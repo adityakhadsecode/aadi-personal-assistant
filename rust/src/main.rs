@@ -1,10 +1,14 @@
 //! aadi-core: Aadi's real-time audio engine.
 //!
-//! Phase 1 ships device listing, a mic level meter and a playback/flush test.
-//! Phase 4 adds VAD, the barge-in controller and the IPC bridge to aadi-brain.
+//! `serve` runs the real-time loop: mic -> Silero VAD -> utterances to the brain,
+//! TTS from the brain -> speaker, and barge-in (flush + spoken cursor). The other
+//! subcommands are hardware and model checks.
 
 mod audio;
 mod config;
+mod engine;
+mod server;
+mod vad;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -27,6 +31,26 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run the audio engine and wait for aadi-brain on the [ipc] address
+    Serve {
+        /// Fake microphone for tests: "SECONDS:FILE.wav,..." (times count from
+        /// when the brain connects)
+        #[arg(long)]
+        mic_script: Option<String>,
+        /// Don't open the speakers; consume audio on a real-time clock instead
+        #[arg(long)]
+        null_output: bool,
+        /// With --null-output: record what would have been played to this WAV
+        #[arg(long, requires = "null_output")]
+        record_output: Option<PathBuf>,
+        /// Exit when the brain disconnects
+        #[arg(long)]
+        once: bool,
+    },
+    /// Run Silero VAD over a WAV file and print the utterances it finds
+    Vad {
+        wav: PathBuf,
+    },
     /// List microphones and speakers
     Devices,
     /// Show a live microphone level meter
@@ -56,15 +80,102 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let (config, config_path) = config::load(cli.config.as_deref())?;
 
-    let filter = EnvFilter::try_from_env("AADI_LOG").unwrap_or_else(|_| EnvFilter::new(&config.logging.level));
+    // onnxruntime logs every session option at info level; keep it to warnings.
+    let filter = EnvFilter::try_from_env("AADI_LOG")
+        .unwrap_or_else(|_| EnvFilter::new(format!("{},ort=warn", config.logging.level)));
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
     tracing::debug!("config: {}", config_path.display());
 
     match cli.command {
+        Command::Serve { mic_script, null_output, record_output, once } => {
+            serve(&config, mic_script, null_output, record_output, once)
+        }
+        Command::Vad { wav } => vad_file(&config, &wav),
         Command::Devices => audio::devices::print_devices(),
         Command::Meter { seconds } => meter(&config, seconds),
         Command::Beep { freq, ms, flush_after_ms, volume } => beep(&config, freq, ms, flush_after_ms, volume),
     }
+}
+
+fn serve(
+    config: &config::Config,
+    mic_script: Option<String>,
+    null_output: bool,
+    record_output: Option<PathBuf>,
+    once: bool,
+) -> Result<()> {
+    let segmenter = vad::SegmenterConfig::from_config(&config.vad);
+    let opts = engine::EngineOptions {
+        input: match mic_script {
+            Some(spec) => engine::InputSpec::Script(spec),
+            None => engine::InputSpec::Device(config.audio.input_device.clone()),
+        },
+        output: if null_output {
+            engine::OutputSpec::Virtual { rate: 48_000, record: record_output }
+        } else {
+            engine::OutputSpec::Device(config.audio.output_device.clone())
+        },
+        model: vad::model_path(&config.vad),
+        segmenter,
+        tts_rate: config.audio.tts_sample_rate,
+    };
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (info, engine_thread) = engine::spawn(opts, cmd_rx, ev_tx)?;
+    println!("  mic:     {} ({} Hz)", info.input, info.input_rate);
+    println!("  speaker: {} ({} Hz)", info.output, info.output_rate);
+    println!("  barge-in: {}", if info.barge_in { "on" } else { "off (half duplex)" });
+
+    let addr: std::net::SocketAddr = format!("{}:{}", config.ipc.host, config.ipc.port)
+        .parse()
+        .map_err(|e| anyhow::anyhow!("bad [ipc] host/port: {e}"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let result = runtime.block_on(server::serve(addr, info, cmd_tx.clone(), ev_rx, once));
+    let _ = cmd_tx.send(engine::Command::Shutdown);
+    let _ = engine_thread.join();
+    result
+}
+
+fn vad_file(config: &config::Config, wav: &std::path::Path) -> Result<()> {
+    let (pcm, rate) = audio::capture::read_wav_mono(wav)?;
+    let pcm = audio::resample::Resampler::convert(rate, vad::RATE, &pcm);
+    let mut silero = vad::Silero::load(&vad::model_path(&config.vad))?;
+    let mut segmenter = vad::Segmenter::new(vad::SegmenterConfig::from_config(&config.vad));
+    let mut events = Vec::new();
+    let mut probs = String::new();
+    let started = Instant::now();
+    let frames = pcm.len() / vad::FRAME;
+    let mut utterance_start = 0.0;
+    for (i, frame) in pcm.as_chunks::<{ vad::FRAME }>().0.iter().enumerate() {
+        let p = silero.prob(frame)?;
+        probs.push(if p >= config.vad.threshold { '#' } else if p >= config.vad.threshold - 0.15 { '+' } else { '.' });
+        segmenter.push(frame, p, false, &mut events);
+        let t = (i + 1) as f32 * vad::FRAME_MS as f32 / 1000.0;
+        for e in events.drain(..) {
+            match e {
+                vad::VadEvent::Start { preroll, .. } => {
+                    utterance_start = t - preroll.len() as f32 / vad::RATE as f32;
+                    println!("  {t:6.2}s  speech start (audio from {utterance_start:.2}s)");
+                }
+                vad::VadEvent::Pause => println!("  {t:6.2}s  pause (early transcription would start here)"),
+                vad::VadEvent::Resume => println!("  {t:6.2}s  resume"),
+                vad::VadEvent::End { speech_ms, forced, .. } => println!(
+                    "  {t:6.2}s  speech end: {:.2}s of audio, {speech_ms} ms speech{}",
+                    t - utterance_start,
+                    if forced { " (cut at max length)" } else { "" }
+                ),
+                vad::VadEvent::Audio(_) => {}
+            }
+        }
+    }
+    let took = started.elapsed().as_secs_f64() * 1000.0;
+    println!("  frames: {probs}");
+    println!(
+        "  {frames} frames of {} ms in {took:.0} ms ({:.2} ms per frame)",
+        vad::FRAME_MS,
+        took / frames.max(1) as f64
+    );
+    Ok(())
 }
 
 fn meter(config: &config::Config, seconds: f32) -> Result<()> {

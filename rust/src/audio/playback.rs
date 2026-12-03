@@ -6,9 +6,14 @@
 //! * `played_frames()`: how many real (non-silence) frames reached the device.
 //!   This is the raw input for the spoken cursor: the brain maps it back to
 //!   text so history only keeps what the user actually heard.
+//!
+//! `Player::virtual_output` runs the same render loop on a timer instead of a
+//! sound card (optionally recording to a WAV), for tests without speakers.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -24,7 +29,7 @@ struct PlaybackState {
 }
 
 pub struct Player {
-    _stream: Stream,
+    _output: Output,
     producer: HeapProd<f32>,
     state: Arc<PlaybackState>,
     pub sample_rate: u32,
@@ -49,7 +54,24 @@ impl Player {
             other => bail!("unsupported speaker sample format {other}"),
         };
         stream.play()?;
-        Ok(Self { _stream: stream, producer, state, sample_rate: config.sample_rate, channels: config.channels })
+        Ok(Self {
+            _output: Output::Device(stream),
+            producer,
+            state,
+            sample_rate: config.sample_rate,
+            channels: config.channels,
+        })
+    }
+
+    /// A speaker that is only a clock: it consumes audio in real time in 10 ms
+    /// ticks. With `record`, everything it "plays" (and the silence between)
+    /// is written to that WAV file.
+    pub fn virtual_output(sample_rate: u32, buffer_secs: f32, record: Option<PathBuf>) -> Result<Self> {
+        let capacity = ((sample_rate as f32 * buffer_secs) as usize).max(1024);
+        let (producer, consumer) = HeapRb::<f32>::new(capacity).split();
+        let state = Arc::new(PlaybackState::default());
+        let clock = VirtualClock::spawn(sample_rate, consumer, state.clone(), record)?;
+        Ok(Self { _output: Output::Virtual(clock), producer, state, sample_rate, channels: 1 })
     }
 
     /// Queue mono samples at the device rate. Returns how many fit.
@@ -90,6 +112,70 @@ impl Player {
 
     pub fn played_frames(&self) -> u64 {
         self.state.played_frames.load(Ordering::Acquire)
+    }
+}
+
+enum Output {
+    Device(#[allow(dead_code)] Stream),
+    Virtual(#[allow(dead_code)] VirtualClock),
+}
+
+struct VirtualClock {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl VirtualClock {
+    fn spawn(rate: u32, mut consumer: HeapCons<f32>, state: Arc<PlaybackState>, record: Option<PathBuf>) -> Result<Self> {
+        let mut writer = match record {
+            Some(path) => {
+                let spec = hound::WavSpec {
+                    channels: 1,
+                    sample_rate: rate,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                };
+                Some(hound::WavWriter::create(&path, spec)?)
+            }
+            None => None,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let thread = std::thread::Builder::new().name("virtual-speaker".into()).spawn(move || {
+            let tick = (rate / 100) as usize;
+            let mut buf = vec![0f32; tick];
+            let t0 = Instant::now();
+            let mut ticks = 0u64;
+            while !stop2.load(Ordering::Acquire) {
+                ticks += 1;
+                render(&mut buf, 1, &mut consumer, &state);
+                if let Some(w) = writer.as_mut() {
+                    for &v in &buf {
+                        let _ = w.write_sample((v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
+                    }
+                    if ticks.is_multiple_of(100) {
+                        let _ = w.flush(); // keeps the header valid if the process is killed
+                    }
+                }
+                let next = t0 + Duration::from_millis(10 * ticks);
+                if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+            }
+            if let Some(w) = writer {
+                let _ = w.finalize();
+            }
+        })?;
+        Ok(Self { stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for VirtualClock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 

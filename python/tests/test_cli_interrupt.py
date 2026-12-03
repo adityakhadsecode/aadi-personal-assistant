@@ -6,6 +6,7 @@ import threading
 from pathlib import Path
 
 from aadi_brain import cli
+from aadi_brain.agent import backends
 from aadi_brain.core.context import INTERRUPT_MARK
 from aadi_brain.llm.base import LLMConnector
 
@@ -39,7 +40,7 @@ def test_ctrl_c_mid_reply_keeps_heard_prefix(tmp_path: Path, monkeypatch, capsys
     (tmp_path / "config.toml").write_text("", encoding="utf-8")
     settings = cli.load_settings(tmp_path / "config.toml", load_env=False)
     connector = SlowConnector()
-    monkeypatch.setattr(cli, "make_connector", lambda _settings: connector)
+    monkeypatch.setattr(backends, "make_connector", lambda _settings: connector)
 
     lines = iter(["first question", "second question", "/exit"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(lines))

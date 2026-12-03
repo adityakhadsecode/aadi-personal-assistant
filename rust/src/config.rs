@@ -41,19 +41,30 @@ impl Default for AudioConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VadConfig {
+    /// Silero model file; empty = %LOCALAPPDATA%\aadi\models (the brain downloads it).
+    pub model: String,
     pub threshold: f32,
+    /// Speech needed to start a turn while Aadi is quiet.
+    pub min_speech_ms: u32,
+    /// false = Aadi can't be interrupted by voice (for open speakers without echo cancelling).
+    pub barge_in: bool,
     pub barge_in_min_speech_ms: u32,
     pub end_of_turn_silence_ms: u32,
     pub preroll_ms: u32,
+    pub max_utterance_s: u32,
 }
 
 impl Default for VadConfig {
     fn default() -> Self {
         Self {
+            model: String::new(),
             threshold: 0.5,
+            min_speech_ms: 100,
+            barge_in: true,
             barge_in_min_speech_ms: 200,
             end_of_turn_silence_ms: 600,
             preroll_ms: 300,
+            max_utterance_s: 30,
         }
     }
 }

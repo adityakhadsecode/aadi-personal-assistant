@@ -47,6 +47,7 @@ def agent_rules(settings: Settings) -> str:
             "with start, for example: start notepad.",
             "- Before deleting files, killing processes, uninstalling software or changing system "
             "settings, say exactly what you will do and wait for the user to say yes.",
+            "- If the user denies a command, do not retry it in another form; say you did not do it.",
             "- After using a tool, tell the user the result in one short sentence.",
         ]
     )

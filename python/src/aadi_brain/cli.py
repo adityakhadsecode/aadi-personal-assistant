@@ -6,6 +6,7 @@
     aadi-brain hear FILE.wav     transcribe with Parakeet
     aadi-brain voices            Phonon's English voices
     aadi-brain speech-bench      TTS -> STT round trip with timings
+    aadi-brain voice             talk to Aadi (starts aadi-core for mic and speakers)
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .agent.backends import AgentBackend, AgentError, AgentEvent, DirectBackend, HermesBackend
+from .agent.backends import AgentBackend, AgentError, AgentEvent, HermesBackend, make_backend
 from .agent.hermes_install import find_hermes
 from .config import ConfigError, Settings, load_settings
 from .core.context import INTERRUPT_MARK
@@ -57,6 +58,17 @@ def main(argv: list[str] | None = None) -> int:
     bench = sub.add_parser("speech-bench", help="TTS -> STT round trip: latency, speed, word error rate")
     bench.add_argument("--save-dir", help="also keep the synthesized WAV files here")
 
+    voice = sub.add_parser("voice", help="talk to Aadi: mic and speakers through aadi-core")
+    voice.add_argument("--agent", choices=["direct", "hermes"], help="override [agent].backend")
+    voice.add_argument("--turns", type=int, help="exit after this many turns (for scripted tests)")
+    voice.add_argument(
+        "--core-arg",
+        action="append",
+        default=[],
+        help="extra argument for a fresh aadi-core, e.g. --core-arg=--null-output (tests)",
+    )
+    voice.add_argument("--no-spawn", action="store_true", help="connect to a running aadi-core, never start one")
+
     args = parser.parse_args(argv)
     _make_console_safe()
 
@@ -84,6 +96,10 @@ def main(argv: list[str] | None = None) -> int:
         from . import speech_cli
 
         return speech_cli.run(args, settings)
+    if args.command == "voice":
+        from . import voice_cli
+
+        return voice_cli.run(args, settings)
     return run_chat(settings)
 
 
@@ -157,15 +173,9 @@ def _ask_approval(event: AgentEvent) -> bool:
     return answer.strip().lower() in ("y", "yes")
 
 
-def _make_backend(settings: Settings) -> AgentBackend:
-    if settings.agent.backend == "hermes":
-        return HermesBackend(settings)
-    return DirectBackend(settings, make_connector(settings))
-
-
 def run_chat(settings: Settings) -> int:
     try:
-        backend = _make_backend(settings)
+        backend = make_backend(settings)
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
@@ -271,6 +281,16 @@ def run_doctor(settings: Settings, *, log_file: Path, ping: bool) -> int:
             healthy = False
         else:
             rows.append((module, f"{importlib.metadata.version(dist)} ({detail})"))
+
+    from .voice.link import find_core_binary
+    from .voice.vad_model import model_path
+
+    core = find_core_binary(settings)
+    rows.append(("aadi-core", str(core) if core else "not built (run `cargo build --release` in rust/)"))
+    vad = model_path(settings)
+    rows.append(("vad model", str(vad) if vad.is_file() else f"downloads on the first `voice` run to {vad}"))
+    barge = "on" if settings.vad.barge_in else "off (half duplex)"
+    rows.append(("voice", f"barge-in {barge}, end of turn after {settings.vad.end_of_turn_silence_ms} ms of silence"))
 
     rows.append(("python", f"{platform.python_version()} ({sys.executable})"))
     rows.append(("log file", str(log_file)))

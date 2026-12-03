@@ -76,10 +76,15 @@ mic_sample_rate = 16000
 tts_sample_rate = 24000
 
 [vad]
+# Silero VAD v6.2.3 runs in aadi-core. Empty = %LOCALAPPDATA%\aadi\models (downloaded on the first `voice` run)
+model = ""
 threshold = 0.5
+min_speech_ms = 100            # speech needed to start a turn while Aadi is quiet
+barge_in = true                # false = Aadi can't be talked over (open speakers without echo cancelling)
 barge_in_min_speech_ms = 200   # sustained speech needed to interrupt Aadi
 end_of_turn_silence_ms = 600
-preroll_ms = 300
+preroll_ms = 300               # audio kept from just before speech starts
+max_utterance_s = 30
 
 [activation]
 mode = "push_to_talk"      # "push_to_talk" | "always_on" | "wake_word"

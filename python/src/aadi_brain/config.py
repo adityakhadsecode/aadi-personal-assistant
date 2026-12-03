@@ -119,10 +119,15 @@ class AudioSettings(_Section):
 
 
 class VadSettings(_Section):
+    # Silero VAD runs in aadi-core; empty = %LOCALAPPDATA%\aadi\models\silero_vad_v6.2.3.onnx
+    model: str = ""
     threshold: float = Field(0.5, gt=0, lt=1)
-    barge_in_min_speech_ms: int = Field(200, ge=0, le=2_000)
+    min_speech_ms: int = Field(100, ge=32, le=2_000)
+    barge_in: bool = True
+    barge_in_min_speech_ms: int = Field(200, ge=32, le=2_000)
     end_of_turn_silence_ms: int = Field(600, ge=100, le=5_000)
     preroll_ms: int = Field(300, ge=0, le=2_000)
+    max_utterance_s: int = Field(30, ge=2, le=300)
 
 
 class ActivationSettings(_Section):

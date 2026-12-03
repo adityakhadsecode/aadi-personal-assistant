@@ -27,7 +27,7 @@ from typing import Any, Literal
 
 from ..config import AnthropicProvider, ConfigError, Settings
 from ..core.context import Conversation
-from ..llm import LLMConnector
+from ..llm import LLMConnector, make_connector
 from ..log import get_logger
 from ..prompts import agent_rules, build_system_prompt, soul_text
 from .hermes_install import HermesInstall, find_hermes
@@ -359,3 +359,10 @@ class HermesBackend(AgentBackend):
 
     async def reset(self) -> None:
         await self._send({"op": "reset"})
+
+
+def make_backend(settings: Settings) -> AgentBackend:
+    """The backend [agent].backend asks for (not started yet)."""
+    if settings.agent.backend == "hermes":
+        return HermesBackend(settings)
+    return DirectBackend(settings, make_connector(settings))
