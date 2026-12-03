@@ -7,7 +7,10 @@ requires-python = ">=3.11,<3.14"
 dependencies = [
     "anthropic>=2.16.0",
     "httpx2>=2.12",
+    "numpy>=2.4.6",
+    "onnx-asr[cpu,hub]>=0.12.0",
     "openai>=3.63.0",
+    "ptts>=0.8.0",
     "pydantic>=2.14.4",
     "python-dotenv>=1.2.4",
 ]
@@ -21,6 +24,8 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-m 'not slow'"
+markers = ["slow: loads the real speech models (run with: uv run pytest -m slow)"]
 
 [dependency-groups]
 dev = [

@@ -18,7 +18,14 @@ A voice assistant for this Windows laptop: Rust real-time audio core (`aadi-core
    ```
    Set `[agent] backend = "hermes"` in `config.toml` to make it the default. When Aadi wants to run a dangerous command (delete, kill, registry, ...) it stops and asks `allow? [y/N]`.
    To change Aadi's Hermes settings, use `hermes config set ...` (the user env var `HERMES_HOME` points at Aadi's folder).
-4. Rust side:
+4. Local speech (models download on first use, ~1 GB):
+   ```powershell
+   uv run aadi-brain say "Hello, I'm Aadi."      # Phonon TTS, plays through the default speaker
+   uv run aadi-brain voices                      # pick a voice for [speech.tts].voice
+   uv run aadi-brain hear recording.wav          # Parakeet STT
+   uv run aadi-brain speech-bench                # TTS -> STT round trip with timings
+   ```
+5. Rust side:
    ```powershell
    cd rust
    cargo run -- devices
@@ -31,6 +38,7 @@ Settings live in `config.toml` (shared by both halves). Keys stay in `.env`.
 ## Tests
 
 ```powershell
-cd python; uv run pytest
+cd python; uv run pytest            # fast tests
+cd python; uv run pytest -m slow    # also loads the real speech models
 cd rust; cargo test
 ```

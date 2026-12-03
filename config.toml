@@ -58,15 +58,16 @@ startup_timeout_s = 180
 # nvidia/parakeet-tdt-0.6b-v3 through onnx-asr
 model = "nemo-parakeet-tdt-0.6b-v3"
 quantization = "int8"      # "int8" | "none"
-provider = "cpu"           # "cpu" | "openvino" | "directml"
+threads = 6                # 6 = the i7-12700H's performance cores; all 20 is 3-5x slower
+provider = "cpu"           # "cpu" (measured best) | "directml" (~6x slower) | "openvino" (fails on this model)
 
 [speech.tts]
 # gradium/phonon-31m-en through ptts
 model = "hf://gradium/phonon-31m-en"
 voice = "Easton"
 quant = "q8"               # "q8" | "q4k"
-threads = 4
-speed = 0.0                # ptts duration_delta: negative = faster, positive = slower
+threads = 4                # measured best of 2 / 4 / 8
+speed = 0.0                # -1..1, negative = faster: -0.5 ~ 22% shorter, +0.5 ~ 22% longer
 
 [audio]
 input_device = ""          # empty = Windows default microphone

@@ -2,12 +2,17 @@
 
     aadi-brain doctor [--ping]   check settings, keys and installed parts
     aadi-brain chat              text chat with Aadi; Ctrl+C interrupts a reply
+    aadi-brain say TEXT          speak with Phonon (--out file.wav to save)
+    aadi-brain hear FILE.wav     transcribe with Parakeet
+    aadi-brain voices            Phonon's English voices
+    aadi-brain speech-bench      TTS -> STT round trip with timings
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.metadata
 import importlib.util
 import os
 import platform
@@ -39,6 +44,19 @@ def main(argv: list[str] | None = None) -> int:
     chat.add_argument("--model", help="override the model for this session")
     chat.add_argument("--agent", choices=["direct", "hermes"], help="override [agent].backend")
 
+    say = sub.add_parser("say", help="speak text with Phonon (plays it, or saves a WAV with --out)")
+    say.add_argument("text")
+    say.add_argument("--out", help="save a WAV file here instead of playing it")
+    say.add_argument("--voice", help="override [speech.tts].voice")
+
+    hear = sub.add_parser("hear", help="transcribe a 16-bit WAV file with Parakeet")
+    hear.add_argument("wav")
+
+    sub.add_parser("voices", help="list Phonon's English voices")
+
+    bench = sub.add_parser("speech-bench", help="TTS -> STT round trip: latency, speed, word error rate")
+    bench.add_argument("--save-dir", help="also keep the synthesized WAV files here")
+
     args = parser.parse_args(argv)
     _make_console_safe()
 
@@ -54,12 +72,18 @@ def main(argv: list[str] | None = None) -> int:
         settings.provider_settings().model = args.model
     if getattr(args, "agent", None):
         settings.agent.backend = args.agent
+    if getattr(args, "voice", None):
+        settings.speech.tts.voice = args.voice
 
     log_file = setup_logging(settings.logging.level, settings.log_dir, console_level="warning")
     log.info("aadi-brain %s start, config=%s", args.command, settings.config_path)
 
     if args.command == "doctor":
         return run_doctor(settings, log_file=log_file, ping=args.ping)
+    if args.command in ("say", "hear", "voices", "speech-bench"):
+        from . import speech_cli
+
+        return speech_cli.run(args, settings)
     return run_chat(settings)
 
 
@@ -237,9 +261,16 @@ def run_doctor(settings: Settings, *, log_file: Path, ping: bool) -> int:
         if settings.agent.backend == "hermes":
             healthy = False
 
-    for module, purpose in (("ptts", "Phonon TTS, Phase 3"), ("onnx_asr", "Parakeet STT, Phase 3")):
-        found = importlib.util.find_spec(module) is not None
-        rows.append((module, "installed" if found else f"not installed yet ({purpose})"))
+    tts, stt = settings.speech.tts, settings.speech.stt
+    for module, dist, detail in (
+        ("ptts", "ptts", f"Phonon TTS, voice {tts.voice}, {tts.quant}, {tts.threads} threads"),
+        ("onnx_asr", "onnx-asr", f"Parakeet STT, {stt.quantization}, {stt.provider}, {stt.threads} threads"),
+    ):
+        if importlib.util.find_spec(module) is None:
+            rows.append((module, "MISSING (run `uv sync` in python/)"))
+            healthy = False
+        else:
+            rows.append((module, f"{importlib.metadata.version(dist)} ({detail})"))
 
     rows.append(("python", f"{platform.python_version()} ({sys.executable})"))
     rows.append(("log file", str(log_file)))

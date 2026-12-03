@@ -1,6 +1,6 @@
 # Aadi — Development Progress & Roadmap
 
-> **Current status:** Phases 0, 1 and 2 done (2026-12-03). Next: Phase 3 (local speech: Parakeet STT + Phonon TTS).
+> **Current status:** Phases 0–3 done (2026-12-03). Next: Phase 4 (real-time audio core, VAD, IPC and the voice loop with barge-in).
 
 ---
 
@@ -35,10 +35,13 @@
 - [ ] Decide on skills: enable `skills` with unneeded bundled skills hidden, once the token budget allows (see architecture 3.4)
 
 ## Phase 3: Local Speech Pipeline (STT + TTS)
-- [ ] `speech/tts_phonon.py`: `ptts` streaming, voice from config, early stop
-- [ ] `speech/stt_parakeet.py`: `onnx-asr` Parakeet v3 int8 on numpy input
-- [ ] `speech/chunker.py`: clause/sentence chunker for streamed tokens
-- [ ] Benchmarks: STT real-time factor, TTS time-to-first-chunk; try OpenVINO / DirectML providers
+- [x] `speech/tts_phonon.py`: `ptts` streaming (async, on a worker thread), voice / quant / threads / speed from config, early stop within one 80 ms chunk
+- [x] `speech/stt_parakeet.py`: `onnx-asr` Parakeet v3 int8 on numpy input, 6 threads, spin-then-stop threading
+- [x] `speech/chunker.py`: clause/sentence chunker for streamed tokens, markdown and dash cleanup
+- [x] `aadi-brain say | hear | voices | speech-bench`
+- [x] Benchmarks: first audio ~65–90 ms, TTS RTF ~0.25, STT ~485 ms per 2.4–4.1 s sentence, round-trip WER ~5% (architecture 3.2)
+- [x] Tried other STT providers: DirectML ~6x slower, OpenVINO fails on this model; CPU stays
+- [ ] Partial transcription while the user speaks (hides most of the STT time) — with the VAD in Phase 4
 
 ## Phase 4: Real-Time Audio Core & Barge-In with Context Preservation
 - [x] Ring-buffer playback with flush + played-frame counter (done early, in Phase 1)
@@ -50,14 +53,14 @@
 - [ ] AEC so barge-in works on open laptop speakers
 
 ## Phase 5: Laptop Control Skills & UX Polish
-- [ ] Activation modes: push-to-talk hotkey, always-on with mute hotkey, wake word
+- [ ] Activation modes: push-to-talk hotkey, always-on with mute hotkey, wake word (Parakeet writes the name as "Adi": match "Adi" and "Aadi")
 - [ ] More Windows skills (media/volume, windows, clipboard, web search)
 - [ ] Tray icon / status indicator (listening, thinking, speaking, interrupted)
 - [ ] Spoken handling of Groq rate limits (connectors already fail fast with retry-after)
 
 ## Phase 6: Testing & Verification
 - [ ] State machine and spoken-cursor unit tests
-- [ ] STT/TTS streaming and cancellation integration tests
+- [x] STT/TTS streaming and cancellation tests (fake ptts for the stop path; `pytest -m slow` on the real models: round trip, barge-in stop, silence)
 - [x] Hermes bridge tests against a fake worker: streaming, tool events, interrupt, heard commit, approvals (allow / deny / barge-in)
 - [ ] Hermes tool calls and safety gate against the real install in CI-style runs (done by hand so far)
 - [ ] End-to-end latency, echo rejection and multi-turn interruption QA on real mic/speakers
@@ -69,3 +72,4 @@
 - **2026-12-03 (later):** Groq key added. `llama-3.1-8b-instant` returns 404 for this account (Groq lists it as enterprise-only now). This key can use `openai/gpt-oss-20b`, `openai/gpt-oss-120b` and `qwen/qwen3.8-27b`, so the default is now `openai/gpt-oss-20b` with low reasoning effort. Live two-turn chat works with history; first token 236–577 ms.
 - **2026-12-03 (Hermes):** Removed the old Hermes v0.20.4 (`%LOCALAPPDATA%\hermes`: install, its sessions/memory, 5 skill junctions into `.agents\skills`, PATH entries, `HERMES_HOME`, its `.env` with an NVIDIA key). The Claude desktop app's browser-use connector ran `uvx` from that folder, so uv/uvx/uvw 0.12.5 were copied to `~\.local\bin` first. Installed Hermes v0.23.6 for Aadi at `%LOCALAPPDATA%\aadi\hermes`. A stray default home created by running `hermes` before `HERMES_HOME` was set was deleted the same minute.
 - **2026-12-03 (Phase 2):** Bridge runs on real Hermes. Findings: Hermes's Groq reasoning rewrite breaks gpt-oss (fixed with `request_overrides`); Hermes's terminal is Git Bash on Windows, not PowerShell (rules fixed); Hermes auto-approves dangerous commands when embedded (fixed with an approval callback; also gave the worker a private stdin so commands can't eat protocol lines); first terminal command cost ~20 s (now pre-warmed at startup); every Groq model on this key is 8K tokens/min and cached tokens count. Timings: startup ~8 s warm, first token ~2 s on a first turn and ~0.35 s on follow-ups, ~0.6–2.3 s per API call. 35 pytest tests.
+- **2026-12-03 (Phase 3):** Speech works locally. Phonon: 4 threads, first audio 65–90 ms, ~4x real time; 37 English voices, `speed` maps to the model's `duration_delta` (±0.5 ≈ ±22% length). Parakeet: transcribes Phonon's speech with ~5% word errors. Two CPU findings: onnxruntime's default 20 threads were 3–5x slower than 6, and its idle threads spinning after each call pushed Phonon's first audio from 70 to 340 ms; `session.force_spinning_stop` fixed both (STT ~485 ms). DirectML ~6x slower; OpenVINO crashes on this int8 export. The CPU ran at 60–90% of base clock during these runs (tent-mode limit). 54 fast + 3 slow tests.

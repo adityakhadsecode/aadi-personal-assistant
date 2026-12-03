@@ -94,6 +94,8 @@ class STTSettings(_Section):
     model: str = "nemo-parakeet-tdt-0.6b-v3"
     quantization: Literal["int8", "none"] = "int8"
     provider: Literal["cpu", "openvino", "directml"] = "cpu"
+    # onnxruntime's default (every logical core) is 3-5x slower on this hybrid CPU.
+    threads: int = Field(6, ge=1, le=64)
 
 
 class TTSSettings(_Section):
