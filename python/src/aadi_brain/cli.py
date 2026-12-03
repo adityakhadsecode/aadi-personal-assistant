@@ -1,0 +1,272 @@
+"""Command line entry point.
+
+    aadi-brain doctor [--ping]   check settings, keys and installed parts
+    aadi-brain chat              text chat with Aadi; Ctrl+C interrupts a reply
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import importlib.util
+import os
+import platform
+import sys
+from contextlib import aclosing
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .agent.backends import AgentBackend, AgentError, AgentEvent, DirectBackend, HermesBackend
+from .agent.hermes_install import find_hermes
+from .config import ConfigError, Settings, load_settings
+from .core.context import INTERRUPT_MARK
+from .llm import ChatMessage, LLMConnector, LLMError, make_connector
+from .log import Stopwatch, get_logger, setup_logging
+
+log = get_logger("cli")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="aadi-brain", description="Aadi's Python sidecar.")
+    parser.add_argument("--config", help="path to config.toml (default: search from the current folder)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    doctor = sub.add_parser("doctor", help="check settings, API keys and installed components")
+    doctor.add_argument("--ping", action="store_true", help="also send one short request to the LLM")
+
+    chat = sub.add_parser("chat", help="text chat with Aadi (Ctrl+C interrupts a reply)")
+    chat.add_argument("--provider", choices=["groq", "openai", "anthropic", "custom"])
+    chat.add_argument("--model", help="override the model for this session")
+    chat.add_argument("--agent", choices=["direct", "hermes"], help="override [agent].backend")
+
+    args = parser.parse_args(argv)
+    _make_console_safe()
+
+    try:
+        settings = load_settings(args.config)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 2
+
+    if getattr(args, "provider", None):
+        settings.llm.provider = args.provider
+    if getattr(args, "model", None):
+        settings.provider_settings().model = args.model
+    if getattr(args, "agent", None):
+        settings.agent.backend = args.agent
+
+    log_file = setup_logging(settings.logging.level, settings.log_dir, console_level="warning")
+    log.info("aadi-brain %s start, config=%s", args.command, settings.config_path)
+
+    if args.command == "doctor":
+        return run_doctor(settings, log_file=log_file, ping=args.ping)
+    return run_chat(settings)
+
+
+def _make_console_safe() -> None:
+    # A redirected stdout on Windows defaults to a legacy code page that turns
+    # characters like a narrow space into "?". Use UTF-8 there; never crash.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not reconfigure:
+            continue
+        if stream.isatty():
+            reconfigure(errors="replace")
+        else:
+            reconfigure(encoding="utf-8", errors="replace")
+
+
+# --------------------------------------------------------------------- chat
+
+
+@dataclass
+class _Reply:
+    parts: list[str] = field(default_factory=list)
+    # Text since the last tool call: the part of the reply a barge-in can cut.
+    segment: list[str] = field(default_factory=list)
+    stats: str = ""
+
+    @property
+    def text(self) -> str:
+        return "".join(self.parts)
+
+    @property
+    def heard(self) -> str:
+        return "".join(self.segment)
+
+
+async def _stream_turn(backend: AgentBackend, user_text: str, reply: _Reply) -> None:
+    watch = Stopwatch()
+    async with aclosing(backend.turn(user_text)) as events:
+        async for event in events:
+            if event.kind == "text":
+                watch.mark("first_token")
+                reply.parts.append(event.text)
+                reply.segment.append(event.text)
+                print(event.text, end="", flush=True)
+            elif event.kind == "tool_start":
+                watch.mark("first_tool")
+                reply.segment.clear()
+                detail = f" {event.detail}" if event.detail else ""
+                print(f"\n  [tool: {event.name}{detail[:120]}]", flush=True)
+            elif event.kind == "tool_done":
+                print(f"  [done: {event.name}]", flush=True)
+            elif event.kind == "approval":
+                reply.segment.clear()
+                allow = _ask_approval(event)
+                await backend.answer_approval(event.request, allow)
+    watch.mark("done")
+    first = watch.marks.get("first_token")
+    first_txt = f"first token {first:.0f} ms" if first is not None else "no text"
+    reply.stats = f"{first_txt} | total {watch.marks['done']:.0f} ms | {backend.label}"
+    log.info("turn %s chars=%d %s", backend.label, len(reply.text), watch.summary())
+
+
+def _ask_approval(event: AgentEvent) -> bool:
+    """Text-mode stand-in for the spoken "may I?". Anything but yes is a no."""
+    print(f"\n  [approval needed: {event.detail or 'flagged command'}]")
+    print(f"  command: {event.name}")
+    try:
+        answer = input("  allow? [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    return answer.strip().lower() in ("y", "yes")
+
+
+def _make_backend(settings: Settings) -> AgentBackend:
+    if settings.agent.backend == "hermes":
+        return HermesBackend(settings)
+    return DirectBackend(settings, make_connector(settings))
+
+
+def run_chat(settings: Settings) -> int:
+    try:
+        backend = _make_backend(settings)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 2
+
+    name = settings.assistant.name
+    with asyncio.Runner() as runner:
+        try:
+            if isinstance(backend, HermesBackend):
+                print(f"Starting {name}'s Hermes agent (first start can take a minute)...", flush=True)
+            try:
+                runner.run(backend.start())
+            except AgentError as exc:
+                print(f"agent error: {exc}", file=sys.stderr)
+                return 1
+            print(f"{name} text chat | {backend.label}")
+            print("Ctrl+C interrupts a reply, /reset clears history, /exit quits.")
+
+            while True:
+                try:
+                    line = input("\nyou> ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    break
+                if not line:
+                    continue
+                if line in ("/exit", "/quit"):
+                    break
+                if line == "/reset":
+                    runner.run(backend.reset())
+                    print("(history cleared)")
+                    continue
+
+                reply = _Reply()
+                print(f"{name.lower()}> ", end="", flush=True)
+                try:
+                    runner.run(_stream_turn(backend, line, reply))
+                except KeyboardInterrupt:
+                    # Text-mode barge-in: keep exactly what was printed.
+                    runner.run(backend.commit(reply.heard, interrupted=True))
+                    print(f"{INTERRUPT_MARK} [interrupted]")
+                    log.info("turn interrupted after %d chars", len(reply.text))
+                    continue
+                except (LLMError, AgentError) as exc:
+                    runner.run(backend.commit(reply.heard, interrupted=True))
+                    print(f"\n[error] {exc}")
+                    log.warning("turn failed: %s", exc)
+                    continue
+                runner.run(backend.commit(reply.heard, interrupted=False))
+                print(f"\n  [{reply.stats}]")
+        finally:
+            runner.run(backend.aclose())
+    return 0
+
+
+# ------------------------------------------------------------------- doctor
+
+
+async def _ping(connector: LLMConnector) -> tuple[str, Stopwatch]:
+    watch = Stopwatch()
+    parts: list[str] = []
+    messages = [ChatMessage("user", "Reply with exactly one word: ready")]
+    async with aclosing(connector.stream(messages)) as deltas:
+        async for delta in deltas:
+            watch.mark("first_token")
+            parts.append(delta)
+    watch.mark("done")
+    return "".join(parts).strip(), watch
+
+
+def run_doctor(settings: Settings, *, log_file: Path, ping: bool) -> int:
+    healthy = True
+    rows: list[tuple[str, str]] = []
+
+    rows.append(("config", str(settings.config_path)))
+    env_file = settings.root_dir / ".env"
+    rows.append((".env", "found" if env_file.is_file() else "missing (copy .env.example to .env)"))
+
+    prov = settings.provider_settings()
+    rows.append(("llm", f"{settings.llm.provider} / {prov.model or '(model not set)'}"))
+    key_set = bool(os.environ.get(prov.api_key_env, "").strip())
+    rows.append(("api key", f"{prov.api_key_env} {'is set' if key_set else 'is MISSING'}"))
+    if not key_set and settings.llm.provider != "custom":
+        healthy = False
+
+    rows.append(("agent backend", settings.agent.backend))
+    hermes = find_hermes(settings.hermes_home)
+    if hermes:
+        rows.append(("aadi's hermes", f"v{hermes.version or '?'} at {hermes.home}"))
+        rows.append(("hermes python", str(hermes.python)))
+        rows.append(("hermes tools", ", ".join(settings.agent.toolsets)))
+    else:
+        rows.append(("aadi's hermes", f"not installed at {settings.hermes_home}"))
+        if settings.agent.backend == "hermes":
+            healthy = False
+
+    for module, purpose in (("ptts", "Phonon TTS, Phase 3"), ("onnx_asr", "Parakeet STT, Phase 3")):
+        found = importlib.util.find_spec(module) is not None
+        rows.append((module, "installed" if found else f"not installed yet ({purpose})"))
+
+    rows.append(("python", f"{platform.python_version()} ({sys.executable})"))
+    rows.append(("log file", str(log_file)))
+
+    width = max(len(label) for label, _ in rows)
+    print("Aadi doctor")
+    for label, value in rows:
+        print(f"  {label.ljust(width)}  {value}")
+
+    if ping:
+        print()
+        try:
+            connector = make_connector(settings)
+        except ConfigError as exc:
+            print(f"  ping skipped: {exc}")
+            return 1
+        with asyncio.Runner() as runner:
+            try:
+                text, watch = runner.run(_ping(connector))
+                first = watch.marks.get("first_token", float("nan"))
+                print(f"  ping ok: '{text}' | first token {first:.0f} ms | total {watch.marks['done']:.0f} ms")
+            except LLMError as exc:
+                print(f"  ping FAILED: {exc}")
+                healthy = False
+            finally:
+                runner.run(connector.aclose())
+
+    print()
+    print("all good" if healthy else "fix the items marked MISSING / FAILED above")
+    return 0 if healthy else 1

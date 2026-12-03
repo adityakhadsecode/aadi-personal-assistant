@@ -1,0 +1,94 @@
+# Aadi settings, shared by aadi-core (Rust) and aadi-brain (Python).
+# API keys never go here: they live in .env next to this file.
+
+[assistant]
+name = "Aadi"
+# How many past user/assistant turns are sent to the LLM each time.
+max_history_turns = 12
+
+[llm]
+# Which connector to use: "groq" | "openai" | "anthropic" | "custom"
+provider = "groq"
+# Reasoning tokens count toward this limit too, so leave headroom.
+max_output_tokens = 1024
+request_timeout_s = 30
+
+[llm.groq]
+# Free-tier models on this key (2026-12-03): openai/gpt-oss-20b, openai/gpt-oss-120b,
+# qwen/qwen3.8-27b. llama-3.1-8b-instant is enterprise-only now (HTTP 404).
+model = "openai/gpt-oss-20b"
+base_url = "https://api.groq.com/openai/v1"
+api_key_env = "GROQ_API_KEY"
+temperature = 0.6
+reasoning_effort = "low"   # "low" | "medium" | "high"; delete the line for non-reasoning models
+
+[llm.openai]
+model = "gpt-5-mini"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+# Reasoning models reject a custom temperature, so it is left unset.
+
+[llm.anthropic]
+model = "claude-haiku-5-5"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[llm.custom]
+# Any OpenAI-compatible server (Ollama, LM Studio, llama.cpp server, vLLM, ...).
+model = ""
+base_url = "http://127.0.0.1:11434/v1"
+api_key_env = "CUSTOM_LLM_API_KEY"
+temperature = 0.6
+
+[agent]
+# "direct" = plain LLM chat, no tools
+# "hermes" = turns go through Aadi's own Hermes Agent (tools, memory, skills)
+backend = "direct"
+# Aadi's Hermes install, memory and skills. Empty = %LOCALAPPDATA%\aadi\hermes
+hermes_home = ""
+# Every toolset adds its tool schemas to every request. Groq's free tier allows 8,000
+# tokens per minute and a tool-using turn makes 2+ requests, so keep this short:
+#   terminal + memory           ~3.2K tokens per request (fits a 2-request turn)
+#   + "skills"                  ~+1.5-2.5K (Aadi's skills; a tool turn then waits on rate limits)
+#   + "file"                    ~+1.3K (terminal can already read and write files)
+toolsets = ["terminal", "memory"]
+max_iterations = 12
+startup_timeout_s = 180
+
+[speech.stt]
+# nvidia/parakeet-tdt-0.6b-v3 through onnx-asr
+model = "nemo-parakeet-tdt-0.6b-v3"
+quantization = "int8"      # "int8" | "none"
+provider = "cpu"           # "cpu" | "openvino" | "directml"
+
+[speech.tts]
+# gradium/phonon-31m-en through ptts
+model = "hf://gradium/phonon-31m-en"
+voice = "Easton"
+quant = "q8"               # "q8" | "q4k"
+threads = 4
+speed = 0.0                # ptts duration_delta: negative = faster, positive = slower
+
+[audio]
+input_device = ""          # empty = Windows default microphone
+output_device = ""         # empty = Windows default speakers
+mic_sample_rate = 16000
+tts_sample_rate = 24000
+
+[vad]
+threshold = 0.5
+barge_in_min_speech_ms = 200   # sustained speech needed to interrupt Aadi
+end_of_turn_silence_ms = 600
+preroll_ms = 300
+
+[activation]
+mode = "push_to_talk"      # "push_to_talk" | "always_on" | "wake_word"
+hotkey = "ctrl+alt+space"
+wake_word = "hey aadi"
+
+[ipc]
+host = "127.0.0.1"
+port = 8765
+
+[logging]
+level = "info"             # "debug" | "info" | "warning" | "error"
+dir = "logs"
