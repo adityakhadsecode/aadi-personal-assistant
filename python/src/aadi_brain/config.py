@@ -116,6 +116,7 @@ class AudioSettings(_Section):
     output_device: str = ""
     mic_sample_rate: int = Field(16_000, ge=8_000, le=96_000)
     tts_sample_rate: int = Field(24_000, ge=8_000, le=96_000)
+    aec: bool = True
 
 
 class VadSettings(_Section):
@@ -130,10 +131,37 @@ class VadSettings(_Section):
     max_utterance_s: int = Field(30, ge=2, le=300)
 
 
+ActivationMode = Literal["push_to_talk", "always_on", "wake_word"]
+
+
 class ActivationSettings(_Section):
-    mode: Literal["push_to_talk", "always_on", "wake_word"] = "push_to_talk"
-    hotkey: str = "ctrl+alt+space"
+    mode: ActivationMode = "push_to_talk"
+    # Tap = one request, hold = talk until released; also stops Aadi mid-reply.
+    hotkey: str = "ctrl+alt+a"
+    # Pauses hands-free listening; "" = no key.
+    mute_hotkey: str = "ctrl+alt+m"
     wake_word: str = "hey aadi"
+    listen_timeout_s: float = Field(8, ge=1, le=120)
+    sounds: bool = True
+
+
+class UiSettings(_Section):
+    tray: bool = True
+    # The glass notch at the top of the screen (drawn by aadi-core).
+    notch: bool = True
+    # "refract": real refraction of the screen behind it (hidden from screenshots);
+    # "frosted": smoked glass, no screen capture.
+    glass: Literal["refract", "frosted"] = "refract"
+
+
+ToolName = Literal["volume", "media", "apps", "clipboard", "web_search", "system"]
+
+
+class ToolsSettings(_Section):
+    # Aadi's own Windows tools; the direct backend sends them with every request.
+    enabled: list[ToolName] = Field(
+        default_factory=lambda: ["volume", "media", "apps", "clipboard", "web_search", "system"]
+    )
 
 
 class IpcSettings(_Section):
@@ -154,6 +182,8 @@ class Settings(_Section):
     audio: AudioSettings = Field(default_factory=AudioSettings)
     vad: VadSettings = Field(default_factory=VadSettings)
     activation: ActivationSettings = Field(default_factory=ActivationSettings)
+    ui: UiSettings = Field(default_factory=UiSettings)
+    tools: ToolsSettings = Field(default_factory=ToolsSettings)
     ipc: IpcSettings = Field(default_factory=IpcSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
 
@@ -217,12 +247,18 @@ def find_config(explicit: str | os.PathLike[str] | None = None) -> Path:
     )
 
 
-def load_settings(path: str | os.PathLike[str] | None = None, *, load_env: bool = True) -> Settings:
+def load_settings(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    load_env: bool = True,
+    override_env: bool = False,
+) -> Settings:
     config_path = find_config(path)
 
     if load_env:
-        # override=False: a variable already set in the shell wins over .env.
-        load_dotenv(config_path.parent / ENV_FILENAME, override=False)
+        # override=False at startup so shell env vars win; override=True on live reload
+        # so a newly saved API key in .env takes effect immediately.
+        load_dotenv(config_path.parent / ENV_FILENAME, override=override_env)
 
     try:
         with config_path.open("rb") as fh:

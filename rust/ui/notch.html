@@ -1,0 +1,661 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aadi notch</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --ink: #ffffff;
+    --dim: rgba(255, 255, 255, 0.68);
+    --faint: rgba(255, 255, 255, 0.52);
+    --listen: #3ee0a1;
+    --think: #ffc24b;
+    --speak: #8fb3ff;
+    --ask: #c4a2ff;
+    --mute: #ff7a7a;
+    --spring: cubic-bezier(.3, 1.45, .5, 1);
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden; background: transparent;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    color: var(--ink); -webkit-user-select: none; user-select: none; cursor: default;
+    -webkit-font-smoothing: antialiased;
+  }
+  body.demo { background: #120c08; }
+  #gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #panel { position: absolute; top: 0; left: 50%; transform: translateX(-50%); overflow: hidden; }
+  body.nogl #panel {
+    background: linear-gradient(180deg, rgba(0,0,0,.95) 0%, rgba(16,18,24,.78) 65%, rgba(28,32,42,.68) 100%);
+    border: 1px solid rgba(255,255,255,.22); border-top: 0;
+    box-shadow: 0 8px 24px rgba(0,0,0,.45);
+    backdrop-filter: blur(18px);
+  }
+
+  .layer {
+    position: absolute; inset: 0; display: flex; align-items: center; gap: 10px; padding: 0 16px;
+    opacity: 0; filter: blur(6px); transform: scale(.94); pointer-events: none; white-space: nowrap;
+    transition: opacity .2s ease, filter .2s ease, transform .45s var(--spring);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, .55);
+  }
+  .layer.on { opacity: 1; filter: none; transform: none; pointer-events: auto; transition-delay: .07s; }
+  .grow { flex: 1; min-width: 0; }
+  .name { font-weight: 600; font-size: 13px; letter-spacing: .1px; }
+  .hint { font-size: 12px; color: var(--faint); font-variant-numeric: tabular-nums; }
+  .pill {
+    font-size: 11px; padding: 2px 8px; border-radius: 999px; color: rgba(255,255,255,.82);
+    background: rgba(255,255,255,.10); border: 1px solid rgba(255,255,255,.16);
+  }
+
+  /* idle: a small pill; hovering shows the controls */
+  .dot {
+    width: 9px; height: 9px; border-radius: 50%; flex: none;
+    background: radial-gradient(circle at 35% 35%, #fff, #a9c2ff 55%, #6a7dff);
+    animation: breathe 3.2s ease-in-out infinite;
+  }
+  @keyframes breathe { 50% { transform: scale(.72); opacity: .7; } }
+  .rest, .controls { display: flex; align-items: center; gap: 10px; width: 100%; transition: opacity .18s ease; }
+  .controls { position: absolute; inset: 0; padding: 0 12px 0 16px; opacity: 0; pointer-events: none; }
+  #panel.hover .l-idle .rest, #panel.hover .l-muted .rest { opacity: 0; }
+  #panel.hover .l-idle .controls, #panel.hover .l-muted .controls { opacity: 1; pointer-events: auto; }
+  .btn {
+    width: 30px; height: 30px; border-radius: 50%; flex: none; display: grid; place-items: center;
+    background: rgba(255,255,255,.10); border: 1px solid rgba(255,255,255,.18); color: #fff; cursor: pointer;
+    transition: background .15s, transform .15s;
+  }
+  .btn:hover { background: rgba(255,255,255,.22); }
+  .btn:active { transform: scale(.92); }
+  .btn svg { width: 15px; height: 15px; }
+  .btn.on { background: rgba(255,122,122,.30); border-color: rgba(255,122,122,.55); }
+
+  /* listening */
+  .live { width: 8px; height: 8px; border-radius: 50%; background: var(--listen); flex: none;
+    box-shadow: 0 0 0 0 rgba(62,224,161,.7); animation: ping 1.4s infinite; }
+  @keyframes ping { 70% { box-shadow: 0 0 0 7px rgba(62,224,161,0); } 100% { box-shadow: 0 0 0 0 rgba(62,224,161,0); } }
+  .bars { display: flex; align-items: center; justify-content: center; gap: 3px; height: 30px; }
+  .bars b { display: block; width: 3px; height: 3px; border-radius: 2px;
+    background: linear-gradient(180deg, #fff, rgba(255,255,255,.6)); }
+
+  /* thinking */
+  .l-thinking { flex-direction: column; align-items: stretch; justify-content: center; gap: 3px; }
+  .think-row { display: flex; align-items: center; gap: 10px; }
+  .hop { display: flex; gap: 4px; flex: none; }
+  .hop span { width: 6px; height: 6px; border-radius: 50%; background: var(--think); animation: hop 1s ease-in-out infinite; }
+  .hop span:nth-child(2) { animation-delay: .15s; } .hop span:nth-child(3) { animation-delay: .3s; }
+  @keyframes hop { 50% { transform: translateY(-4px); opacity: .45; } }
+  .shimmer { position: absolute; inset: 0; pointer-events: none;
+    background: linear-gradient(100deg, transparent 25%, rgba(255,255,255,.10) 50%, transparent 75%);
+    background-size: 220% 100%; animation: sweep 1.8s linear infinite; }
+  @keyframes sweep { from { background-position: 160% 0; } to { background-position: -60% 0; } }
+  .heard { font-size: 12px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; padding-left: 28px; }
+
+  /* speaking: the mascot orb and lyric-style captions */
+  .orb { width: 46px; height: 46px; flex: none; position: relative; }
+  .orb .core {
+    position: absolute; inset: 0; border-radius: 50%;
+    background: conic-gradient(from 0deg, #7aa2ff, #b48cff, #ff8fc8, #4fd8f0, #7aa2ff);
+    animation: spin 5s linear infinite, wobble 2.6s ease-in-out infinite;
+    box-shadow: 0 0 18px rgba(122,162,255,.65), inset 0 0 10px rgba(255,255,255,.55);
+  }
+  .orb .shine { position: absolute; inset: 7px; border-radius: 50%; pointer-events: none;
+    background: radial-gradient(circle at 34% 30%, rgba(255,255,255,.95), rgba(255,255,255,.15) 42%, transparent 68%); }
+  @keyframes spin { to { rotate: 360deg; } }
+  @keyframes wobble {
+    0%, 100% { border-radius: 50% 50% 50% 50%; }
+    33% { border-radius: 56% 44% 52% 48% / 46% 56% 44% 54%; }
+    66% { border-radius: 45% 55% 47% 53% / 55% 45% 55% 45%; }
+  }
+  .lyrics { display: flex; flex-direction: column; justify-content: center; gap: 2px; min-width: 0; white-space: normal; }
+  .lyrics .prev { font-size: 12px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lyrics .now {
+    font-size: 15px; font-weight: 650; line-height: 1.25; letter-spacing: .1px;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .lyrics .now.enter { animation: rise .38s var(--spring); }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); filter: blur(3px); } }
+
+  /* asking */
+  .l-asking { flex-direction: column; align-items: stretch; justify-content: center; gap: 12px; padding: 14px 18px; white-space: normal; }
+  .ask-top { display: flex; gap: 12px; align-items: flex-start; }
+  .ask-icon { width: 30px; height: 30px; border-radius: 10px; flex: none; display: grid; place-items: center;
+    background: rgba(196,162,255,.28); border: 1px solid rgba(255,255,255,.22); }
+  .ask-icon svg { width: 16px; height: 16px; }
+  .ask-q { font-size: 13.5px; font-weight: 600; line-height: 1.3;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .ask-sub { font-size: 12px; color: var(--dim); margin-top: 3px; }
+  .ask-btns { display: flex; justify-content: flex-end; gap: 8px; }
+  .gbtn {
+    font: inherit; font-size: 12px; font-weight: 600; padding: 6px 16px; border-radius: 999px; cursor: pointer; color: #fff;
+    background: rgba(255,255,255,.12); border: 1px solid rgba(255,255,255,.26); backdrop-filter: blur(4px);
+  }
+  .gbtn:hover { background: rgba(255,255,255,.22); }
+  .gbtn.yes { background: rgba(196,162,255,.42); border-color: rgba(255,255,255,.42); }
+  .gbtn.yes:hover { background: rgba(196,162,255,.6); }
+
+  .l-muted .rest svg { width: 14px; height: 14px; color: var(--mute); flex: none; }
+  .ring { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--faint); flex: none; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="panel">
+  <div class="layer l-idle">
+    <div class="rest"><div class="dot"></div><span class="name" data-name>Aadi</span><span class="grow"></span><span class="hint" data-hotkey></span></div>
+    <div class="controls">
+      <div class="dot"></div><span class="pill" data-mode></span><span class="grow"></span>
+      <button class="btn" data-cmd="talk" title="Talk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+      <button class="btn" data-cmd="mute" data-mute-btn title="Mute hands-free listening"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 9v2a3 3 0 0 0 5.1 2.1M15 9.3V6a3 3 0 0 0-5.9-.7M5 11a7 7 0 0 0 11.9 5M19 11a7 7 0 0 1-.4 2.3M12 18v3M3 3l18 18"/></svg></button>
+      <button class="btn" data-cmd="settings" title="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+    </div>
+  </div>
+
+  <div class="layer l-listening">
+    <div class="live"></div><span class="name">Listening</span>
+    <div class="bars grow" id="micBars"></div>
+    <span class="pill" data-mode></span>
+  </div>
+
+  <div class="layer l-thinking">
+    <div class="shimmer"></div>
+    <div class="think-row"><div class="hop"><span></span><span></span><span></span></div><span class="name" id="thinkLabel">Thinking</span></div>
+    <div class="heard" id="heard"></div>
+  </div>
+
+  <div class="layer l-speaking">
+    <div class="orb" id="orb"><div class="core"></div><div class="shine"></div></div>
+    <div class="lyrics grow"><div class="prev" id="prevLine"></div><div class="now" id="nowLine"></div></div>
+    <button class="btn" data-cmd="stop" title="Stop speaking"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="6.5" y="6.5" width="11" height="11" rx="2.5"/></svg></button>
+  </div>
+
+  <div class="layer l-asking">
+    <div class="ask-top">
+      <div class="ask-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg></div>
+      <div><div class="ask-q" id="askQ">Should I go ahead?</div><div class="ask-sub">Say yes or no, or tap.</div></div>
+    </div>
+    <div class="ask-btns"><button class="gbtn" data-approve="0">Deny</button><button class="gbtn yes" data-approve="1">Allow</button></div>
+  </div>
+
+  <div class="layer l-muted">
+    <div class="rest"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 9v2a3 3 0 0 0 5.1 2.1M15 9.3V6a3 3 0 0 0-5.9-.7M5 11a7 7 0 0 0 11.9 5M12 18v3M3 3l18 18"/></svg><span class="name">Muted</span><span class="grow"></span><span class="hint" data-mute-hotkey></span></div>
+    <div class="controls">
+      <span class="name" style="color:var(--mute)">Muted</span><span class="grow"></span>
+      <button class="btn on" data-cmd="mute" title="Unmute"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+      <button class="btn" data-cmd="settings" title="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg></button>
+    </div>
+  </div>
+
+  <div class="layer l-offline">
+    <div class="ring"></div><span class="hint">Aadi is offline</span>
+  </div>
+</div>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------- setup
+const VIEW_W = 640, VIEW_H = 250;
+const app = !!(window.ipc && window.ipc.postMessage);
+const params = new URLSearchParams(location.search);
+const send = (msg) => { if (app) window.ipc.postMessage(JSON.stringify(msg)); };
+window.addEventListener("error", (e) => {
+  send({ cmd: "error", message: `${e.message || "error"} @ ${e.lineno}:${e.colno}` });
+});
+window.addEventListener("unhandledrejection", (e) => {
+  send({ cmd: "error", message: `rejection: ${e.reason}` });
+});
+
+// Panel sizes per state: width, height, bottom corner radius (CSS px).
+const SIZES = {
+  offline:   [168, 30, 15],
+  idle:      [204, 36, 18],
+  idleHover: [318, 46, 23],
+  muted:     [204, 36, 18],
+  mutedHover:[250, 46, 23],
+  listening: [384, 60, 26],
+  thinking:  [404, 70, 28],
+  speaking:  [486, 106, 34],
+  asking:    [486, 146, 34],
+};
+const TINT = {
+  offline: [0.5, 0.5, 0.55], idle: [0.56, 0.7, 1.0], muted: [1.0, 0.48, 0.48],
+  listening: [0.24, 0.88, 0.63], thinking: [1.0, 0.76, 0.29], speaking: [0.56, 0.7, 1.0], asking: [0.77, 0.64, 1.0],
+};
+const MODES = { push_to_talk: "Push to talk", always_on: "Always on", wake_word: "Wake word" };
+const TOOLS = {
+  system: "Checking the system", volume: "Adjusting the volume", media: "Controlling media",
+  apps: "Working with your apps", clipboard: "Using the clipboard", web_search: "Searching the web",
+  aadi_web_search: "Searching the web", terminal: "Running a command", memory: "Checking my memory",
+  process_manage: "Managing a process",
+};
+
+const panel = document.getElementById("panel");
+const S = {
+  state: "offline", mode: "push_to_talk", muted: false, hover: false,
+  hotkey: "ctrl+alt+a", muteHotkey: "ctrl+alt+m", name: "Aadi",
+  mic: 0, out: 0, micTarget: 0, outTarget: 0,
+  glass: "refract", heard: "", tool: "", lines: [], ask: "",
+};
+
+function keyLabel(spec) {
+  return (spec || "").split("+").map(k => k.trim()).filter(Boolean)
+    .map(k => k.length === 1 ? k.toUpperCase() : k[0].toUpperCase() + k.slice(1)).join("+");
+}
+
+// ---------------------------------------------------------------- springs
+class Spring {
+  constructor(v) { this.v = v; this.target = v; this.vel = 0; }
+  step(dt) {
+    const k = 380, c = 2 * Math.sqrt(k) * 0.74; // a little under-damped: a liquid bounce
+    const a = k * (this.target - this.v) - c * this.vel;
+    this.vel += a * dt; this.v += this.vel * dt;
+    if (Math.abs(this.target - this.v) < 0.05 && Math.abs(this.vel) < 0.05) { this.v = this.target; this.vel = 0; }
+  }
+  get moving() { return this.v !== this.target || this.vel !== 0; }
+}
+const W = new Spring(SIZES.offline[0]), H = new Spring(SIZES.offline[1]), R = new Spring(SIZES.offline[2]);
+
+function sizeKey() {
+  if ((S.state === "idle" || S.state === "muted") && S.hover) return S.state + "Hover";
+  return SIZES[S.state] ? S.state : "idle";
+}
+
+let lastRegion = "";
+function sendRegion(final) {
+  // Clickable area: the panel now and where it is heading, plus a margin.
+  const [tw, th] = SIZES[sizeKey()];
+  const w = Math.ceil((final ? tw : Math.max(tw, W.v)) + 16);
+  const h = Math.ceil((final ? th : Math.max(th, H.v)) + 8);
+  const x = Math.floor((VIEW_W - w) / 2);
+  const key = `${x},${w},${h}`;
+  if (key !== lastRegion) { lastRegion = key; send({ cmd: "region", x, y: 0, w, h }); }
+}
+
+function retarget() {
+  const [w, h, r] = SIZES[sizeKey()];
+  W.target = w; H.target = h; R.target = r;
+  sendRegion(false);
+  wake();
+}
+
+// ---------------------------------------------------------------- content
+const $ = (id) => document.getElementById(id);
+function render() {
+  for (const el of panel.querySelectorAll(".layer")) {
+    el.classList.toggle("on", el.classList.contains("l-" + S.state));
+  }
+  panel.classList.toggle("hover", S.hover);
+  for (const el of document.querySelectorAll("[data-mode]")) el.textContent = MODES[S.mode] || S.mode;
+  for (const el of document.querySelectorAll("[data-name]")) el.textContent = S.name;
+  for (const el of document.querySelectorAll("[data-hotkey]")) el.textContent = keyLabel(S.hotkey);
+  for (const el of document.querySelectorAll("[data-mute-hotkey]")) el.textContent = keyLabel(S.muteHotkey);
+  for (const el of document.querySelectorAll("[data-mute-btn]")) el.style.display = S.mode === "push_to_talk" ? "none" : "";
+  $("thinkLabel").textContent = S.tool ? (TOOLS[S.tool] || "Using " + S.tool.replace(/_/g, " ")) + "…" : "Thinking…";
+  $("heard").textContent = S.heard ? "“" + S.heard + "”" : "";
+  $("askQ").textContent = S.ask || "Should I go ahead?";
+  const [prev, now] = [S.lines[S.lines.length - 2] || "", S.lines[S.lines.length - 1] || ""];
+  $("prevLine").textContent = prev;
+  const nowEl = $("nowLine");
+  if (nowEl.textContent !== now) {
+    nowEl.textContent = now;
+    nowEl.classList.remove("enter"); void nowEl.offsetWidth; nowEl.classList.add("enter");
+  }
+}
+
+function setState(state) {
+  if (state === S.state) return;
+  if (state === "listening" && S.state !== "listening") S.micTarget = 0;
+  if (state === "thinking" && S.state !== "speaking" && S.state !== "asking") S.tool = "";
+  S.state = state;
+  if (state === "idle" || state === "offline" || state === "muted") { S.lines = []; S.ask = ""; }
+  render(); retarget();
+}
+
+// The API aadi-core calls (window.aadi.*).
+window.aadi = {
+  config(c) {
+    S.glass = c.glass || S.glass;
+    if (S.glass !== "refract") { clearTimeout(backdropTimer); liveBackdrop = false; }
+    startBackdrop();
+    wake();
+  },
+  update(m) {
+    S.mode = m.mode || S.mode; S.muted = !!m.muted; S.name = m.name || S.name;
+    S.hotkey = m.hotkey ?? S.hotkey; S.muteHotkey = m.mute_hotkey ?? S.muteHotkey;
+    render(); setState(m.state || "idle"); retarget();
+  },
+  brain(e) {
+    switch (e.event) {
+      case "heard": S.heard = e.text || ""; S.tool = ""; S.lines = []; break;
+      case "say": if (e.text) { S.lines.push(e.text.trim()); S.lines = S.lines.slice(-3); } break;
+      case "notice": if (e.text) { S.lines.push(e.text.trim()); S.lines = S.lines.slice(-3); } break;
+      case "tool": S.tool = e.name || ""; break;
+      case "ask": S.ask = e.question || ""; break;
+      case "answered": S.ask = ""; break;
+    }
+    render();
+  },
+  levels(mic, out) { S.micTarget = level(mic); S.outTarget = level(out); wake(); },
+};
+
+function level(rms) {
+  const db = 20 * Math.log10(rms + 1e-6);
+  return Math.min(1, Math.max(0, (db + 56) / 40));
+}
+
+panel.addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-cmd]");
+  if (btn) { send({ cmd: btn.dataset.cmd }); if (!app) demoCommand(btn.dataset.cmd); return; }
+  const ap = ev.target.closest("[data-approve]");
+  if (ap) { send({ cmd: "approve", allow: ap.dataset.approve === "1" }); S.ask = ""; render(); }
+});
+panel.addEventListener("mouseenter", () => { S.hover = true; render(); retarget(); });
+panel.addEventListener("mouseleave", () => { S.hover = false; render(); retarget(); });
+
+const micBars = [];
+for (let i = 0; i < 30; i++) { const b = document.createElement("b"); $("micBars").appendChild(b); micBars.push(b); }
+
+// ---------------------------------------------------------------- WebGL glass
+const canvas = $("gl");
+let gl = null;
+const U = {};
+let tex = null;
+let liveBackdrop = false;
+
+try {
+  gl = canvas.getContext("webgl", { premultipliedAlpha: true, alpha: true, antialias: false });
+  if (!gl) throw new Error("WebGL unavailable");
+  const VS = `attribute vec2 p; void main() { gl_Position = vec4(p, 0.0, 1.0); }`;
+  const FS = `
+precision highp float;
+uniform vec2 uRes; uniform float uDpr; uniform vec2 uView;
+uniform vec2 uSize; uniform float uRadius; uniform float uEar;
+uniform sampler2D uTex; uniform float uFrosted;
+uniform vec3 uTint; uniform float uLevel; uniform float uTime;
+
+float sdPanel(vec2 p) {
+  // A box hanging from the top edge: only its bottom corners are rounded
+  // (the top ones sit above the window).
+  float r = min(uRadius, min(uSize.x, uSize.y) * 0.5);
+  vec2 c = vec2(0.0, (uSize.y - r) * 0.5);
+  vec2 b = vec2(uSize.x * 0.5, (uSize.y + r) * 0.5);
+  vec2 q = abs(p - c) - b + r;
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+float earFill(vec2 p) {
+  // Concave fillets where the notch meets the top of the screen.
+  float ax = abs(p.x) - uSize.x * 0.5;
+  if (ax < -0.5 || ax > uEar || p.y > uEar) return 0.0;
+  float d = length(vec2(ax, p.y) - vec2(uEar, uEar));
+  return clamp(d - uEar + 0.5, 0.0, 1.0);
+}
+vec3 backdrop(vec2 css) {
+  return texture2D(uTex, clamp(css / uView, vec2(0.002), vec2(0.998))).rgb;
+}
+vec3 soft(vec2 css, float r) {
+  vec3 a = backdrop(css) * 0.24;
+  a += backdrop(css + vec2(r, 0.0)) * 0.095; a += backdrop(css - vec2(r, 0.0)) * 0.095;
+  a += backdrop(css + vec2(0.0, r)) * 0.095; a += backdrop(css - vec2(0.0, r)) * 0.095;
+  a += backdrop(css + vec2(r, r) * 0.7) * 0.095; a += backdrop(css - vec2(r, r) * 0.7) * 0.095;
+  a += backdrop(css + vec2(r, -r) * 0.7) * 0.095; a += backdrop(css - vec2(r, -r) * 0.7) * 0.095;
+  return a;
+}
+void main() {
+  vec2 css = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y) / uDpr;
+  vec2 p = css - vec2(uView.x * 0.5, 0.0);
+  float h = max(uSize.y, 1.0);
+  float sd = sdPanel(p);
+  float inside = clamp(0.5 - sd * uDpr, 0.0, 1.0);
+  float ear = earFill(p);
+  float t = clamp(p.y / h, 0.0, 1.0);
+
+  // Outside: a soft shadow under the glass, and a glow that follows the voice.
+  vec4 outside = vec4(0.0);
+  if (sd > 0.0) {
+    float below = smoothstep(-0.1, 0.7, p.y / h);
+    float shadow = 0.30 * exp(-sd / 9.0) * below;
+    float glow = uLevel * 0.42 * exp(-sd / 7.0) * below;
+    outside = vec4(uTint * glow, shadow + glow);
+  }
+  if (inside <= 0.0 && ear <= 0.0) { gl_FragColor = outside; return; }
+
+  // Surface normal from the shape; the bevel bends light near the edges.
+  vec2 e = vec2(0.6, 0.0);
+  vec2 n = vec2(sdPanel(p + e.xy) - sdPanel(p - e.xy), sdPanel(p + e.yx) - sdPanel(p - e.yx));
+  n = n / max(length(n), 1e-4);
+  float di = max(-sd, 0.0);
+  float bevel = clamp(min(h, uSize.x) * 0.34, 7.0, 24.0);
+  float edge = clamp(1.0 - di / bevel, 0.0, 1.0);
+  float bend = edge * edge * (3.0 - 2.0 * edge);
+
+  // Refraction: a slight lens in the middle, the backdrop pulled in from
+  // outside along the rim, each colour a little differently (the rainbow fringe).
+  vec2 centre = vec2(uView.x * 0.5, h * 0.62);
+  vec2 base = centre + (css - centre) * 0.93;
+  float k = 20.0 * bend;
+  float blur = 1.4 + 1.2 * (1.0 - bend);
+  vec3 col = vec3(soft(base + n * k, blur).r, soft(base + n * k * 1.12, blur).g, soft(base + n * k * 1.26, blur).b);
+  if (uFrosted > 0.5) col = mix(vec3(0.13, 0.13, 0.16), uTint * 0.35, 0.18 * t);
+  float lum = dot(col, vec3(0.299, 0.587, 0.114));
+  col = mix(vec3(lum), col, 1.22) * 0.9;
+  col += uTint * (0.05 + 0.10 * uLevel) * smoothstep(0.35, 1.0, t);
+
+  // Black at the top (it merges with the screen edge), glass at the bottom.
+  float start = mix(0.55, 0.22, clamp((h - 36.0) / 70.0, 0.0, 1.0));
+  float black = 1.0 - smoothstep(start, 1.0, t) * 0.9;
+  col = mix(col, vec3(0.0), black);
+
+  // Rim light, strongest on the glass, plus a faint spectral edge.
+  float glass = 1.0 - black;
+  float rim = smoothstep(1.6, 0.0, di);
+  float lit = max(pow(max(dot(n, normalize(vec2(-0.55, 0.85))), 0.0), 1.6), pow(max(dot(n, normalize(vec2(0.55, 0.85))), 0.0), 1.6));
+  col += vec3(rim * (0.18 + 0.62 * lit) * (0.15 + 0.85 * glass));
+  float ang = atan(n.y, n.x);
+  vec3 spectrum = 0.5 + 0.5 * cos(ang * 3.0 + vec3(0.0, 2.1, 4.2) + uTime * 0.25);
+  col += spectrum * smoothstep(6.0, 1.0, di) * 0.10 * glass;
+  // A thin inner highlight just above the bottom edge.
+  col += vec3(0.08) * smoothstep(4.0, 2.0, di) * smoothstep(1.0, 2.5, di) * glass;
+
+  float a = max(inside, ear * (1.0 - inside));
+  vec3 rgb = inside > 0.0 ? col : vec3(0.0);
+  gl_FragColor = vec4(rgb * a, a) + outside * (1.0 - a);
+}`;
+
+  function shader(type, src) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, shader(gl.VERTEX_SHADER, VS));
+  gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FS));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, "p");
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  for (const n of ["uRes", "uDpr", "uView", "uSize", "uRadius", "uEar", "uTex", "uFrosted", "uTint", "uLevel", "uTime"]) U[n] = gl.getUniformLocation(prog, n);
+
+  tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([28, 26, 30, 255]));
+} catch (err) {
+  gl = null;
+  document.body.classList.add("nogl");
+  send({ cmd: "error", message: "WebGL fallback: " + err });
+}
+
+function upload(source) {
+  if (!gl || !tex) return;
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+  liveBackdrop = true;
+  wake();
+}
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(VIEW_W * dpr); canvas.height = Math.round(VIEW_H * dpr);
+  if (gl) gl.viewport(0, 0, canvas.width, canvas.height);
+  wake();
+}
+window.addEventListener("resize", resize);
+
+// ---------------------------------------------------------------- backdrop
+let backdropTimer = 0, backdropBusy = false;
+function startBackdrop() {
+  clearTimeout(backdropTimer);
+  if (!app || S.glass !== "refract") return;
+  const next = () => {
+    const busy = !["idle", "offline", "muted"].includes(S.state) || S.hover;
+    backdropTimer = setTimeout(fetchBackdrop, busy ? 90 : 450);
+  };
+  async function fetchBackdrop() {
+    if (backdropBusy || document.hidden) return next();
+    backdropBusy = true;
+    try {
+      const res = await fetch("backdrop", { cache: "no-store" });
+      if (res.ok) upload(await createImageBitmap(await res.blob()));
+    } catch (e) { /* the next try may work */ }
+    backdropBusy = false;
+    next();
+  }
+  fetchBackdrop();
+}
+
+// ---------------------------------------------------------------- frame loop
+let raf = 0, last = 0, t0 = performance.now();
+function wake() { if (!raf) { last = performance.now(); raf = requestAnimationFrame(frame); } }
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  W.step(dt); H.step(dt); R.step(dt);
+  // Levels: fast attack, slower release.
+  S.mic += (S.micTarget - S.mic) * (S.micTarget > S.mic ? 0.5 : 0.12);
+  S.out += (S.outTarget - S.out) * (S.outTarget > S.out ? 0.45 : 0.1);
+  if (!app) demoLevels(now);
+
+  panel.style.width = W.v.toFixed(2) + "px";
+  panel.style.height = H.v.toFixed(2) + "px";
+  panel.style.borderRadius = `0 0 ${R.v.toFixed(2)}px ${R.v.toFixed(2)}px`;
+
+  const tsec = (now - t0) / 1000;
+  if (S.state === "listening") {
+    micBars.forEach((b, i) => {
+      const mid = 1 - Math.abs(i - micBars.length / 2) / (micBars.length / 2);
+      const wave = 0.35 + 0.65 * Math.abs(Math.sin(tsec * 8 + i * 0.66) * Math.cos(tsec * 3.1 + i * 0.21));
+      b.style.height = (3 + S.mic * wave * (0.45 + 0.55 * mid) * 26).toFixed(1) + "px";
+    });
+  }
+  if (S.state === "speaking") {
+    $("orb").style.transform = `scale(${(0.9 + S.out * 0.24).toFixed(3)})`;
+  }
+
+  const dpr = window.devicePixelRatio || 1;
+  const voice = S.state === "speaking" ? S.out : S.state === "listening" ? S.mic : 0;
+  if (gl) {
+    gl.uniform2f(U.uRes, canvas.width, canvas.height);
+    gl.uniform1f(U.uDpr, dpr);
+    gl.uniform2f(U.uView, VIEW_W, VIEW_H);
+    gl.uniform2f(U.uSize, Math.max(0, W.v), Math.max(0, H.v));
+    gl.uniform1f(U.uRadius, Math.max(0, R.v));
+    gl.uniform1f(U.uEar, 11);
+    gl.uniform1i(U.uTex, 0);
+    gl.uniform1f(U.uFrosted, liveBackdrop && S.glass === "refract" ? 0 : 1);
+    gl.uniform3fv(U.uTint, TINT[S.state] || TINT.idle);
+    gl.uniform1f(U.uLevel, voice);
+    gl.uniform1f(U.uTime, tsec);
+    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  const springs = W.moving || H.moving || R.moving;
+  if (!springs) sendRegion(true);
+  const live = S.state === "listening" || S.state === "speaking" || S.state === "thinking" || !app;
+  if (springs || live || Math.abs(S.micTarget - S.mic) > 0.002 || Math.abs(S.outTarget - S.out) > 0.002) {
+    raf = requestAnimationFrame(frame);
+  } else {
+    raf = 0;
+  }
+}
+
+// ---------------------------------------------------------------- demo (in a browser)
+function demoBackdrop() {
+  // A warm amber wallpaper with silky folds, like the one in the reference.
+  const c = document.createElement("canvas"); c.width = VIEW_W; c.height = VIEW_H;
+  const g = c.getContext("2d");
+  const base = g.createLinearGradient(0, 0, VIEW_W, VIEW_H);
+  base.addColorStop(0, "#f3b45a"); base.addColorStop(.45, "#d9792a"); base.addColorStop(1, "#7c3510");
+  g.fillStyle = base; g.fillRect(0, 0, VIEW_W, VIEW_H);
+  const fold = (y0, amp, phase, width, color) => {
+    g.beginPath();
+    for (let x = -20; x <= VIEW_W + 20; x += 8) {
+      const y = y0 + Math.sin(x / 95 + phase) * amp + Math.sin(x / 41 + phase * 2) * amp * 0.25;
+      x === -20 ? g.moveTo(x, y) : g.lineTo(x, y);
+    }
+    g.lineWidth = width; g.strokeStyle = color; g.lineCap = "round"; g.stroke();
+  };
+  g.filter = "blur(14px)";
+  fold(40, 26, 0.3, 46, "rgba(255,226,170,.85)");
+  fold(110, 34, 1.7, 38, "rgba(90,30,6,.55)");
+  fold(150, 30, 2.6, 52, "rgba(255,200,120,.7)");
+  fold(215, 24, 4.1, 44, "rgba(70,22,4,.6)");
+  g.filter = "none";
+  g.fillStyle = "rgba(255,255,255,.9)"; g.font = "600 13px Segoe UI";
+  g.fillText("9:41", 20, 236);
+  return c;
+}
+const DEMO = [
+  ["idle", 1600, {}], ["idle", 1800, { hover: true }], ["listening", 2600, {}],
+  ["thinking", 2000, { heard: "Play Last Christmas on YouTube", tool: "apps" }],
+  ["speaking", 4200, { lines: ["Opening YouTube in Edge.", "Playing Last Christmas by Wham! Enjoy the song."] }],
+  ["asking", 3000, { ask: "Should I restart the laptop? Anything unsaved in open apps could be lost." }],
+  ["muted", 1600, {}],
+];
+let demoStep = 0, demoTimer = 0;
+function demoApply([state, , extra]) {
+  S.hover = !!extra.hover; S.heard = extra.heard || S.heard; S.tool = extra.tool || "";
+  if (extra.lines) S.lines = extra.lines.slice(); if (extra.ask) S.ask = extra.ask;
+  S.muted = state === "muted"; S.mode = state === "muted" ? "always_on" : "wake_word";
+  S.state = "";
+  setState(state); render(); retarget();
+}
+function demoNext() { const step = DEMO[demoStep % DEMO.length]; demoApply(step); demoStep++; demoTimer = setTimeout(demoNext, step[1]); }
+function demoLevels(now) {
+  const t = now / 1000;
+  const env = Math.max(0, Math.sin(t * 6.3) * Math.sin(t * 2.1)) * 0.75 + 0.18;
+  S.mic = S.state === "listening" ? env : 0; S.out = S.state === "speaking" ? env : 0;
+}
+function demoCommand(cmd) { if (cmd === "stop") setState("idle"); }
+
+// ---------------------------------------------------------------- start
+resize();
+if (app) {
+  render(); retarget();
+  send({ cmd: "ready" });
+} else {
+  document.body.classList.add("demo");
+  const wall = demoBackdrop();
+  document.body.style.background = `url(${wall.toDataURL()}) 0 0 / ${VIEW_W}px ${VIEW_H}px no-repeat, #7c3510`;
+  upload(wall);
+  const fixed = params.get("state");
+  if (fixed) {
+    const step = DEMO.find(s => s[0] === fixed && (!!s[2].hover) === (params.get("hover") === "1")) || DEMO.find(s => s[0] === fixed) || DEMO[0];
+    demoApply(step);
+    W.v = W.target; H.v = H.target; R.v = R.target;
+  } else {
+    demoNext();
+  }
+  wake();
+}
+</script>
+</body>
+</html>

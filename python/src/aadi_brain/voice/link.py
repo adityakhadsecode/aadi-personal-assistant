@@ -26,7 +26,7 @@ from ..log import get_logger
 
 log = get_logger("core-link")
 
-PROTOCOL = 1
+PROTOCOL = 3
 
 
 class CoreError(Exception):
@@ -43,11 +43,18 @@ class CoreHello:
     mic_rate: int
     tts_rate: int
     barge_in: bool
+    mode: str
+    hotkey: str
+    mute_hotkey: str
+    tray: bool
+    aec: bool = False
 
     @classmethod
     def parse(cls, msg: dict[str, Any]) -> CoreHello:
         try:
-            return cls(**{name: msg[name] for name in cls.__dataclass_fields__})
+            fields = {name: msg[name] for name in cls.__dataclass_fields__ if name != "aec"}
+            fields["aec"] = bool(msg.get("aec", False))
+            return cls(**fields)
         except KeyError as exc:
             raise CoreError(f"aadi-core sent an incomplete hello (missing {exc})") from exc
 
@@ -116,6 +123,34 @@ class CoreLink:
     async def stop(self) -> None:
         await self._send_json({"type": "stop"})
 
+    async def listen(self, timeout_s: float | None = None) -> None:
+        """Open the mic for one answer (push to talk has it closed otherwise)."""
+        msg: dict[str, Any] = {"type": "listen"}
+        if timeout_s is not None:
+            msg["timeout_ms"] = round(timeout_s * 1000)
+        await self._send_json(msg)
+
+    async def status(self, state: str) -> None:
+        """Tell the core what Aadi is doing, for the tray icon."""
+        await self._send_json({"type": "status", "state": state})
+
+    async def ui_event(self, event: str, **fields: Any) -> None:
+        """Send a display update to the notch or settings window."""
+        await self._send_json({"type": "ui", "event": event, **fields})
+
+    async def test_say(self, wav: Path | str) -> None:
+        """Tests: play a WAV into aadi-core's fake mic now (core started with --mic-feed)."""
+        await self._send_json({"type": "test_say", "wav": str(Path(wav).resolve())})
+
+    async def test_key(self, action: str) -> None:
+        """Tests: press the talk key ("down", "up", "tap") or the mute key ("mute")."""
+        await self._send_json({"type": "test_key", "action": action})
+
+    async def shutdown(self) -> None:
+        """Ask aadi-core to exit (it removes its tray icon on the way out)."""
+        with contextlib.suppress(CoreError):
+            await self._send_json({"type": "shutdown"})
+
     async def aclose(self) -> None:
         await self._ws.close()
 
@@ -167,7 +202,11 @@ class CoreProcess:
             return ""
         return "\n".join(text.strip().splitlines()[-lines:])
 
-    async def stop(self) -> None:
+    async def stop(self, *, grace_s: float = 0.0) -> None:
+        """Wait up to ``grace_s`` for a clean exit (after a shutdown message), then terminate."""
+        if self.proc.returncode is None and grace_s > 0:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.proc.wait(), grace_s)
         if self.proc.returncode is None:
             self.proc.terminate()
             with contextlib.suppress(TimeoutError):
@@ -187,11 +226,13 @@ async def start_core(settings: Settings, extra_args: list[str]) -> CoreProcess |
     return await CoreProcess.start(settings, extra_args)
 
 
-async def connect_core(settings: Settings, process: CoreProcess | None, *, timeout: float = 30.0) -> CoreLink:
+async def connect_core(
+    settings: Settings, process: CoreProcess | None, *, timeout: float = 30.0, link_cls: type[CoreLink] = CoreLink
+) -> CoreLink:
     deadline = time.monotonic() + timeout
     while True:
         try:
-            return await CoreLink.connect(settings.ipc.host, settings.ipc.port)
+            return await link_cls.connect(settings.ipc.host, settings.ipc.port)
         except OSError as exc:
             if process and process.proc.returncode is not None:
                 raise CoreError(f"aadi-core exited (code {process.proc.returncode}):\n{process.log_tail()}") from exc

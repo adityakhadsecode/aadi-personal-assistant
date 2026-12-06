@@ -7,13 +7,15 @@ import os
 import httpx2
 
 from ..config import AnthropicProvider, ConfigError, Settings
-from .base import ChatMessage, LLMConnector, LLMError, RateLimitedError
+from .base import ChatMessage, LLMConnector, LLMError, RateLimitedError, ToolCall, ToolSpec
 
 __all__ = [
     "ChatMessage",
     "LLMConnector",
     "LLMError",
     "RateLimitedError",
+    "ToolCall",
+    "ToolSpec",
     "make_connector",
 ]
 

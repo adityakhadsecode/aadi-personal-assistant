@@ -1,0 +1,590 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aadi settings</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --text: #ffffff;
+    --text-2: rgba(255, 255, 255, 0.74);
+    --text-3: rgba(255, 255, 255, 0.56);
+    --card: rgba(255, 255, 255, 0.055);
+    --card-hover: rgba(255, 255, 255, 0.085);
+    --line: rgba(255, 255, 255, 0.085);
+    --field: rgba(255, 255, 255, 0.06);
+    --field-line: rgba(255, 255, 255, 0.14);
+    --accent: #78bfff;
+    --accent-ink: #001a33;
+    --good: #6ccb5f;
+    --bad: #ff99a4;
+    --radius: 8px;
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font: 14px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    color: var(--text); background: transparent; overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  body.demo { background: #1c1f26; }
+  .app { display: grid; grid-template-columns: 208px 1fr; height: 100%; }
+
+  nav { padding: 18px 10px; display: flex; flex-direction: column; gap: 2px; }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 4px 10px 18px; }
+  .brand .mark {
+    width: 26px; height: 26px; border-radius: 50%; flex: none;
+    background: conic-gradient(from 0deg, #7aa2ff, #b48cff, #ff8fc8, #4fd8f0, #7aa2ff);
+  }
+  .brand b { font-size: 15px; font-weight: 600; }
+  .brand span { display: block; font-size: 12px; color: var(--text-3); }
+  nav button {
+    all: unset; display: flex; align-items: center; gap: 12px; padding: 9px 12px; border-radius: 6px;
+    color: var(--text-2); cursor: pointer; position: relative;
+  }
+  nav button svg { width: 17px; height: 17px; flex: none; }
+  nav button:hover { background: rgba(255, 255, 255, 0.05); color: var(--text); }
+  nav button.on { background: rgba(255, 255, 255, 0.07); color: var(--text); }
+  nav button.on::before {
+    content: ""; position: absolute; left: 0; top: 50%; width: 3px; height: 16px; margin-top: -8px;
+    border-radius: 2px; background: var(--accent);
+  }
+  nav button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+  main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .scroll { flex: 1; overflow-y: auto; padding: 26px 28px 20px 8px; }
+  .scroll::-webkit-scrollbar { width: 10px; }
+  .scroll::-webkit-scrollbar-thumb { background: rgba(255,255,255,.14); border-radius: 5px; border: 3px solid transparent; background-clip: padding-box; }
+  section { display: none; max-width: 640px; }
+  section.on { display: block; }
+  h1 { font-size: 26px; font-weight: 600; margin: 0 0 4px; letter-spacing: -0.2px; }
+  .lede { color: var(--text-2); margin: 0 0 22px; }
+  h2 { font-size: 14px; font-weight: 600; margin: 22px 0 8px; }
+
+  .group { display: flex; flex-direction: column; gap: 3px; }
+  .row {
+    display: flex; align-items: center; gap: 16px; padding: 13px 16px; min-height: 64px;
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+  }
+  .group .row:not(:first-child):not(:last-child) { border-radius: 2px; }
+  .group .row:first-child:not(:last-child) { border-radius: var(--radius) var(--radius) 2px 2px; }
+  .group .row:last-child:not(:first-child) { border-radius: 2px 2px var(--radius) var(--radius); }
+  .row .icon { width: 20px; height: 20px; flex: none; color: var(--text-2); }
+  .row .what { flex: 1; min-width: 0; }
+  .row .what b { display: block; font-weight: 400; }
+  .row .what small { display: block; font-size: 13px; color: var(--text-3); margin-top: 1px; }
+  .row .ctl { flex: none; display: flex; align-items: center; gap: 10px; }
+  .row.stack { flex-wrap: wrap; }
+  .row[hidden] { display: none; }
+
+  input[type=text], input[type=password], select {
+    font: inherit; color: var(--text); background: var(--field); border: 1px solid var(--field-line);
+    border-bottom-color: rgba(255,255,255,.3); border-radius: 5px; padding: 6px 10px; height: 34px; width: 240px;
+    outline: none;
+  }
+  input:hover, select:hover { background: rgba(255,255,255,.085); }
+  input:focus, select:focus { background: rgba(10,12,16,.6); border-bottom: 2px solid var(--accent); padding-bottom: 5px; }
+  select { appearance: none; padding-right: 30px; cursor: pointer;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='%23ffffffcc' stroke-width='1.3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat; background-position: right 10px center; }
+  select option { background: #2b2b2b; color: #fff; }
+  input.keys { cursor: pointer; caret-color: transparent; font-variant-numeric: tabular-nums; }
+  input.keys.recording { border-bottom: 2px solid var(--accent); padding-bottom: 5px; color: var(--accent); }
+
+  .seg { display: inline-flex; padding: 3px; gap: 2px; border-radius: 7px; background: rgba(0,0,0,.25); border: 1px solid var(--line); }
+  .seg button {
+    all: unset; padding: 6px 14px; border-radius: 5px; color: var(--text-2); cursor: pointer; font-size: 13.5px;
+  }
+  .seg button:hover { color: var(--text); background: rgba(255,255,255,.05); }
+  .seg button.on { background: rgba(255,255,255,.12); color: var(--text); box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); }
+  .seg button:focus-visible { outline: 2px solid var(--accent); }
+
+  .toggle { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; color: var(--text-2); }
+  .toggle input { position: absolute; opacity: 0; pointer-events: none; }
+  .toggle i {
+    width: 40px; height: 20px; border-radius: 10px; border: 1px solid rgba(255,255,255,.6); position: relative;
+    transition: background .15s, border-color .15s;
+  }
+  .toggle i::after {
+    content: ""; position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%;
+    background: rgba(255,255,255,.8); transition: transform .18s cubic-bezier(.3,1.4,.5,1), background .15s;
+  }
+  .toggle input:checked + i { background: var(--accent); border-color: var(--accent); }
+  .toggle input:checked + i::after { transform: translateX(20px); background: var(--accent-ink); }
+  .toggle input:focus-visible + i { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .toggle span { min-width: 22px; font-size: 13.5px; }
+
+  .slider { display: flex; align-items: center; gap: 10px; color: var(--text-3); font-size: 13px; }
+  input[type=range] { width: 200px; accent-color: var(--accent); }
+
+  .note { font-size: 13px; color: var(--text-3); margin: 10px 2px 0; }
+  .note code { font: 12.5px Consolas, monospace; color: var(--text-2); background: rgba(255,255,255,.06); padding: 1px 5px; border-radius: 4px; }
+  .keystate { font-size: 12.5px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--text-2); white-space: nowrap; }
+  .keystate.set { color: var(--good); border-color: rgba(108,203,95,.35); }
+
+  footer {
+    display: flex; align-items: center; gap: 10px; padding: 14px 28px 16px 8px;
+    border-top: 1px solid var(--line);
+  }
+  .status { flex: 1; color: var(--text-2); font-size: 13px; min-width: 0; }
+  .status.ok { color: var(--good); }
+  .status.err { color: var(--bad); }
+  .btn {
+    font: inherit; height: 34px; padding: 0 20px; border-radius: 5px; cursor: pointer; color: var(--text);
+    background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.1); border-bottom-color: rgba(255,255,255,.04);
+  }
+  .btn:hover { background: rgba(255,255,255,.1); }
+  .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 600; }
+  .btn.primary:hover { background: #8fcbff; }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .btn:focus-visible { outline: 2px solid var(--text); outline-offset: 1px; }
+
+  .banner { display: none; margin: 0 0 16px; padding: 10px 14px; border-radius: var(--radius);
+    background: rgba(255,153,164,.12); border: 1px solid rgba(255,153,164,.3); color: var(--bad); }
+  .banner.on { display: block; }
+
+  @media (max-width: 640px) {
+    .app { grid-template-columns: 64px 1fr; }
+    nav button span, .brand div { display: none; }
+    .brand { padding-left: 8px; }
+    input[type=text], input[type=password], select { width: 190px; }
+    input[type=range] { width: 140px; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <nav aria-label="Settings sections">
+    <div class="brand"><div class="mark"></div><div><b data-name>Aadi</b><span>Settings</span></div></div>
+    <button data-tab="listening" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg><span>Listening</span></button>
+    <button data-tab="voice"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg><span>Voice &amp; audio</span></button>
+    <button data-tab="model"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M10 10h4v4h-4z"/></svg><span>AI model</span></button>
+    <button data-tab="notch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M8 4v2.5a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2V4"/></svg><span>Notch</span></button>
+  </nav>
+
+  <main>
+    <div class="scroll">
+      <div class="banner" id="banner"></div>
+
+      <section data-section="listening" class="on">
+        <h1>Listening</h1>
+        <p class="lede">How you start a conversation, and the keys that control Aadi.</p>
+        <div class="group">
+          <div class="row">
+            <div class="what"><b>Listening mode</b><small id="modeHelp"></small></div>
+            <div class="ctl"><div class="seg" data-field="mode">
+              <button data-value="push_to_talk">Push to talk</button><button data-value="always_on">Always on</button><button data-value="wake_word">Wake word</button>
+            </div></div>
+          </div>
+          <div class="row" data-show="wake_word">
+            <div class="what"><b>Wake word</b><small>Say it before a request, like “hey aadi, what time is it”.</small></div>
+            <div class="ctl"><input type="text" data-field="wake_word" spellcheck="false" maxlength="40"></div>
+          </div>
+        </div>
+        <h2>Keys</h2>
+        <div class="group">
+          <div class="row">
+            <div class="what"><b>Talk key</b><small>Hold to talk, or tap to start and stop. Click the box, then press new keys.</small></div>
+            <div class="ctl"><input type="text" class="keys" data-field="hotkey" readonly></div>
+          </div>
+          <div class="row">
+            <div class="what"><b>Mute key</b><small>Turns hands-free listening off and on.</small></div>
+            <div class="ctl"><input type="text" class="keys" data-field="mute_hotkey" readonly></div>
+          </div>
+        </div>
+        <h2>Behaviour</h2>
+        <div class="group">
+          <div class="row">
+            <div class="what"><b>Sounds</b><small>A soft chime when Aadi starts and stops listening.</small></div>
+            <div class="ctl"><label class="toggle"><span></span><input type="checkbox" data-field="sounds"><i></i></label></div>
+          </div>
+          <div class="row">
+            <div class="what"><b>Let me interrupt</b><small>Start talking while Aadi speaks and it stops to listen.</small></div>
+            <div class="ctl"><label class="toggle"><span></span><input type="checkbox" data-field="barge_in"><i></i></label></div>
+          </div>
+        </div>
+      </section>
+
+      <section data-section="voice">
+        <h1>Voice &amp; audio</h1>
+        <p class="lede">How Aadi hears and speaks, and which microphone and speakers it uses.</p>
+        <div class="group">
+          <div class="row">
+            <div class="what"><b>Text-to-speech model (TTS)</b><small>Downloads automatically from Hugging Face when switched.</small></div>
+            <div class="ctl"><select data-field="tts_model" id="ttsModelSelect"></select></div>
+          </div>
+          <div class="row">
+            <div class="what"><b>Voice</b><small id="voiceHelp">A local voice that runs on this laptop.</small></div>
+            <div class="ctl"><select data-field="voice" id="voiceSelect"></select></div>
+          </div>
+          <div class="row">
+            <div class="what"><b>Speaking speed</b><small id="speedHelp">Normal</small></div>
+            <div class="ctl"><div class="slider">Faster<input type="range" min="-1" max="1" step="0.05" data-field="speed" aria-label="Speaking speed">Slower</div></div>
+          </div>
+        </div>
+        <h2>Speech recognition</h2>
+        <div class="group">
+          <div class="row">
+            <div class="what"><b>Speech-to-text model (STT)</b><small>Downloads automatically from Hugging Face when switched.</small></div>
+            <div class="ctl"><select data-field="stt_model" id="sttModelSelect"></select></div>
+          </div>
+        </div>
+        <h2>Devices</h2>
+        <div class="group">
+          <div class="row">
+            <div class="what"><b>Microphone</b><small>“Windows default” follows the system setting.</small></div>
+            <div class="ctl"><select data-field="input_device" id="inputSelect"></select></div>
+          </div>
+          <div class="row">
+            <div class="what"><b>Speakers</b><small>Where Aadi plays its voice.</small></div>
+            <div class="ctl"><select data-field="output_device" id="outputSelect"></select></div>
+          </div>
+          <div class="row">
+            <div class="what"><b>Echo cancellation</b><small>Keeps Aadi from hearing itself through open speakers.</small></div>
+            <div class="ctl"><label class="toggle"><span></span><input type="checkbox" data-field="aec"><i></i></label></div>
+          </div>
+        </div>
+      </section>
+
+      <section data-section="model">
+        <h1>AI model</h1>
+        <p class="lede">The model that understands you and decides what to do.</p>
+        <div class="group">
+          <div class="row">
+            <div class="what"><b>Agent</b><small id="backendHelp"></small></div>
+            <div class="ctl"><div class="seg" data-field="backend">
+              <button data-value="direct">Direct</button><button data-value="hermes">Hermes</button>
+            </div></div>
+          </div>
+          <div class="row">
+            <div class="what"><b>Provider</b><small>Who runs the model.</small></div>
+            <div class="ctl"><select data-field="provider">
+              <option value="groq">Groq</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="custom">Custom (OpenAI-compatible)</option>
+            </select></div>
+          </div>
+          <div class="row">
+            <div class="what"><b>Model</b><small>The model name the provider uses.</small></div>
+            <div class="ctl"><input type="text" data-field="model" spellcheck="false" maxlength="120"></div>
+          </div>
+          <div class="row">
+            <div class="what"><b>API key</b><small>Leave empty to keep the saved key. <span id="keyWhere"></span></small></div>
+            <div class="ctl"><span class="keystate" id="keyState"></span><input type="password" id="apiKey" autocomplete="off" spellcheck="false" placeholder="Paste a new key"></div>
+          </div>
+        </div>
+        <p class="note">Keys are stored in <code>.env</code> next to <code>config.toml</code>, never in the config file itself.</p>
+      </section>
+
+      <section data-section="notch">
+        <h1>Notch</h1>
+        <p class="lede">The glass panel at the top of the screen.</p>
+        <div class="group">
+          <div class="row">
+            <div class="what"><b>Show the notch</b><small>State, captions, and Talk, Stop and Settings buttons.</small></div>
+            <div class="ctl"><label class="toggle"><span></span><input type="checkbox" data-field="notch"><i></i></label></div>
+          </div>
+          <div class="row">
+            <div class="what"><b>Glass</b><small id="glassHelp"></small></div>
+            <div class="ctl"><div class="seg" data-field="glass">
+              <button data-value="refract">Real glass</button><button data-value="frosted">Frosted</button>
+            </div></div>
+          </div>
+          <div class="row">
+            <div class="what"><b>Tray icon</b><small>An icon near the clock with the same controls.</small></div>
+            <div class="ctl"><label class="toggle"><span></span><input type="checkbox" data-field="tray"><i></i></label></div>
+          </div>
+        </div>
+        <p class="note" id="configPath"></p>
+      </section>
+    </div>
+
+    <footer>
+      <div class="status" id="status" role="status"></div>
+      <button class="btn" id="revert" disabled>Revert</button>
+      <button class="btn primary" id="save" disabled>Save</button>
+    </footer>
+  </main>
+</div>
+
+<script>
+"use strict";
+const app = !!(window.ipc && window.ipc.postMessage);
+const send = (msg) => { if (app) window.ipc.postMessage(JSON.stringify(msg)); };
+const $ = (id) => document.getElementById(id);
+
+const MODE_HELP = {
+  push_to_talk: "Hold or tap the talk key. Nothing is heard otherwise.",
+  always_on: "Aadi listens all the time and answers when you speak.",
+  wake_word: "Aadi listens for its name first.",
+};
+const BACKEND_HELP = {
+  direct: "Fast. Aadi calls the model itself with its Windows tools.",
+  hermes: "Hermes Agent runs the turn: more tools and memory, a bit slower.",
+};
+const GLASS_HELP = {
+  refract: "Bends the screen behind it. The notch is hidden from screenshots and screen sharing.",
+  frosted: "Smoked glass. Shows up in screenshots; no screen capture.",
+};
+
+let data = null;      // what aadi-core sent (values, providers, devices, voices)
+let saved = null;     // values as last loaded or saved
+let form = null;      // values being edited
+let busy = false;
+
+// ---------------------------------------------------------------- navigation
+for (const b of document.querySelectorAll("nav [data-tab]")) {
+  b.addEventListener("click", () => showTab(b.dataset.tab));
+}
+function showTab(tab) {
+  for (const b of document.querySelectorAll("nav [data-tab]")) b.classList.toggle("on", b.dataset.tab === tab);
+  for (const s of document.querySelectorAll("section")) s.classList.toggle("on", s.dataset.section === tab);
+  try { localStorage.setItem("aadi.settings.tab", tab); } catch (e) {}
+}
+try { const t = localStorage.getItem("aadi.settings.tab"); if (t) showTab(t); } catch (e) {}
+
+// ---------------------------------------------------------------- keys
+function keyLabel(spec) {
+  return (spec || "").split("+").map(k => k.trim()).filter(Boolean)
+    .map(k => k.length === 1 ? k.toUpperCase() : k[0].toUpperCase() + k.slice(1)).join(" + ");
+}
+function keyName(e) {
+  const c = e.code;
+  if (/^Key[A-Z]$/.test(c)) return c.slice(3).toLowerCase();
+  if (/^Digit\d$/.test(c)) return c.slice(5);
+  if (/^F\d{1,2}$/.test(c)) return c.toLowerCase();
+  return c.toLowerCase();
+}
+for (const input of document.querySelectorAll("input.keys")) {
+  input.addEventListener("focus", () => { input.classList.add("recording"); input.value = "Press keys…"; });
+  input.addEventListener("blur", () => { input.classList.remove("recording"); input.value = keyLabel(form[input.dataset.field]); });
+  input.addEventListener("keydown", (e) => {
+    e.preventDefault();
+    if (e.key === "Escape" || e.key === "Tab") { input.blur(); return; }
+    const mods = [e.ctrlKey && "ctrl", e.altKey && "alt", e.shiftKey && "shift", e.metaKey && "super"].filter(Boolean);
+    if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) { input.value = keyLabel(mods.join("+")) + " + …"; return; }
+    form[input.dataset.field] = [...mods, keyName(e)].join("+");
+    input.blur();
+    changed();
+  });
+}
+
+// ---------------------------------------------------------------- binding
+function fill() {
+  for (const el of document.querySelectorAll("[data-field]")) {
+    const k = el.dataset.field, v = form[k];
+    if (el.classList.contains("seg")) {
+      for (const b of el.querySelectorAll("button")) b.classList.toggle("on", b.dataset.value === v);
+    } else if (el.type === "checkbox") {
+      el.checked = !!v;
+      el.parentElement.querySelector("span").textContent = v ? "On" : "Off";
+    } else if (el.classList.contains("keys")) {
+      if (document.activeElement !== el) el.value = keyLabel(v);
+    } else if (el.tagName === "SELECT") {
+      ensureOption(el, v);
+      el.value = v;
+    } else if (document.activeElement !== el) {
+      el.value = v;
+    }
+  }
+  $("modeHelp").textContent = MODE_HELP[form.mode] || "";
+  $("backendHelp").textContent = BACKEND_HELP[form.backend] || "";
+  $("glassHelp").textContent = GLASS_HELP[form.glass] || "";
+  for (const row of document.querySelectorAll("[data-show]")) row.hidden = row.dataset.show !== form.mode;
+  const s = Number(form.speed) || 0;
+  $("speedHelp").textContent = Math.abs(s) < 0.03 ? "Normal" : s < 0 ? `Faster (${Math.round(-s * 44)}% shorter)` : `Slower (${Math.round(s * 44)}% longer)`;
+  const p = data.providers?.[form.provider] || {};
+  const ks = $("keyState");
+  ks.textContent = p.key_set ? "Key saved" : "No key";
+  ks.classList.toggle("set", !!p.key_set);
+  $("keyWhere").textContent = p.key_env ? `Saved as ${p.key_env}.` : "";
+}
+function ensureOption(select, value) {
+  if (value === undefined || value === null) return;
+  if (![...select.options].some(o => o.value === value)) {
+    const o = document.createElement("option"); o.value = value; o.textContent = value + " (not found)";
+    select.appendChild(o);
+  }
+}
+
+document.addEventListener("click", (e) => {
+  const b = e.target.closest(".seg button");
+  if (!b) return;
+  form[b.closest(".seg").dataset.field] = b.dataset.value;
+  changed();
+});
+document.addEventListener("input", (e) => {
+  const el = e.target.closest("[data-field]");
+  if (el && !el.classList.contains("keys")) {
+    form[el.dataset.field] = el.type === "checkbox" ? el.checked : el.type === "range" ? Number(el.value) : el.value;
+    if (el.dataset.field === "provider") {
+      // Each provider keeps its own model name in config.toml.
+      form.model = data.providers?.[form.provider]?.model ?? form.model;
+    }
+  }
+  if (el || e.target.id === "apiKey") changed();
+});
+
+function dirty() {
+  return JSON.stringify(form) !== JSON.stringify(saved) || $("apiKey").value.trim() !== "";
+}
+function changed() {
+  fill();
+  const d = dirty();
+  $("save").disabled = busy || !d;
+  $("revert").disabled = busy || !d;
+  if (d) status("");
+}
+function status(text, kind) {
+  const s = $("status"); s.textContent = text; s.className = "status" + (kind ? " " + kind : "");
+}
+
+$("revert").addEventListener("click", () => { form = { ...saved }; $("apiKey").value = ""; changed(); status("Changes discarded."); });
+$("save").addEventListener("click", () => {
+  if (busy || !dirty()) return;
+  busy = true; changed(); status("Saving…");
+  const key = $("apiKey").value.trim();
+  send({ cmd: "save", values: form, key: key || null });
+  if (!app) setTimeout(() => window.aadi.saved({ ok: true, changed: ["voice"], restart: true }), 300);
+});
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); $("save").click(); }
+});
+
+// ---------------------------------------------------------------- calls from aadi-core
+const LABELS = {
+  "listening mode": "listening mode", keys: "keys", "wake word": "wake word", sounds: "sounds",
+  interruptions: "interruptions", devices: "devices", "STT model": "STT model", "TTS model": "TTS model",
+  voice: "voice", model: "model", notch: "notch", tray: "tray",
+};
+
+const DEFAULT_STT_MODELS = [
+  { id: "nemo-parakeet-tdt-0.6b-v3", label: "Parakeet TDT 0.6B v3", detail: "Multilingual, fast & accurate" },
+  { id: "nemo-parakeet-tdt-0.6b-v2", label: "Parakeet TDT 0.6B v2", detail: "English" },
+  { id: "nemo-parakeet-ctc-0.6b", label: "Parakeet CTC 0.6B", detail: "English, fastest" },
+  { id: "nemo-parakeet-rnnt-0.6b", label: "Parakeet RNNT 0.6B", detail: "English" },
+  { id: "nemo-canary-1b-v2", label: "Canary 1B v2", detail: "Multilingual, high accuracy" },
+  { id: "whisper-base", label: "Whisper Base", detail: "Compact, multilingual" },
+  { id: "gigaam-multilingual-ctc", label: "GigaAM Multilingual CTC", detail: "Multilingual" },
+];
+const DEFAULT_TTS_MODELS = [
+  { id: "hf://gradium/phonon-31m-en", label: "Phonon 31M English", detail: "Fast, ~65 MB" },
+  { id: "hf://gradium/phonon-40m-en", label: "Phonon 40M English", detail: "Higher quality, ~75 MB" },
+  { id: "hf://gradium/phonon-40m-multilingual", label: "Phonon 40M Multilingual", detail: "EN / FR / DE / ES / PT" },
+  { id: "hf://gradium/phonon-40m-fr", label: "Phonon 40M French", detail: "French" },
+  { id: "hf://gradium/phonon-40m-de", label: "Phonon 40M German", detail: "German" },
+  { id: "hf://gradium/phonon-40m-es", label: "Phonon 40M Spanish", detail: "Spanish" },
+  { id: "hf://gradium/phonon-40m-pt", label: "Phonon 40M Portuguese", detail: "Portuguese" },
+];
+
+function fillModels(selectId, list, fallback) {
+  const sel = $(selectId); sel.innerHTML = "";
+  const items = (list && list.length) ? list : fallback;
+  for (const m of items) {
+    const o = document.createElement("option");
+    o.value = m.id;
+    o.textContent = m.detail ? `${m.label} (${m.detail})` : m.label;
+    sel.appendChild(o);
+  }
+}
+
+function fillVoices(rawVoices) {
+  const voices = $("voiceSelect"); voices.innerHTML = "";
+  const list = (rawVoices || []).map(v => typeof v === "string" ? { name: v } : v).filter(v => v && v.name);
+  for (const v of list) {
+    const o = document.createElement("option"); o.value = v.name;
+    const extra = [v.gender, v.description].filter(Boolean).join(", ");
+    o.textContent = extra ? `${v.name} (${extra})` : v.name;
+    voices.appendChild(o);
+  }
+  $("voiceHelp").textContent = list.length ? "A local voice that runs on this laptop." : "The voice list appears once Aadi's brain has connected.";
+}
+
+window.aadi = {
+  loaded(d) {
+    if (d.error) { $("banner").textContent = "Couldn't read the settings: " + d.error; $("banner").classList.add("on"); return; }
+    data = d;
+    $("banner").classList.remove("on");
+    fillModels("sttModelSelect", d.stt_models, DEFAULT_STT_MODELS);
+    fillModels("ttsModelSelect", d.tts_models, DEFAULT_TTS_MODELS);
+    fillVoices(d.voices);
+    for (const [id, names] of [["inputSelect", d.devices?.inputs || []], ["outputSelect", d.devices?.outputs || []]]) {
+      const sel = $(id); sel.innerHTML = "";
+      const def = document.createElement("option"); def.value = ""; def.textContent = "Windows default"; sel.appendChild(def);
+      for (const n of names) { const o = document.createElement("option"); o.value = n; o.textContent = n; sel.appendChild(o); }
+    }
+    $("configPath").innerHTML = "";
+    if (d.config_path) {
+      $("configPath").append("Everything here is saved to ");
+      const c = document.createElement("code"); c.textContent = d.config_path; $("configPath").append(c, ".");
+    }
+    saved = { ...d.values }; form = { ...d.values };
+    $("apiKey").value = "";
+    busy = false; changed(); status("");
+  },
+  catalog(c) {
+    if (c.stt_models) fillModels("sttModelSelect", c.stt_models, DEFAULT_STT_MODELS);
+    if (c.tts_models) fillModels("ttsModelSelect", c.tts_models, DEFAULT_TTS_MODELS);
+    if (c.voices) fillVoices(c.voices);
+    if (form) fill();
+  },
+  saved(r) {
+    if (!r.ok) { busy = false; changed(); status(r.error || "Couldn't save.", "err"); return; }
+    saved = { ...form };
+    if ($("apiKey").value.trim() && data.providers?.[form.provider]) data.providers[form.provider].key_set = true;
+    $("apiKey").value = "";
+    const what = (r.changed || []).map(c => LABELS[c] || c);
+    if (r.reloading_brain) {
+      busy = true;
+      changed();
+      status(`Saved (${what.join(", ")}). Loading live…`);
+      return;
+    }
+    busy = false;
+    changed();
+    if (!what.length) status("Saved. Nothing changed.", "ok");
+    else status(`Saved (${what.join(", ")}). Applied live.`, "ok");
+  },
+  reloadStatus(e) {
+    const st = e.state || "";
+    const msg = e.message || "";
+    if (st === "loading") {
+      busy = true;
+      changed();
+      status(msg || "Loading…");
+    } else if (st === "error") {
+      busy = false;
+      changed();
+      status(msg || "Couldn't apply changes.", "err");
+    } else {
+      busy = false;
+      changed();
+      status(msg || "Applied live — no restart needed.", "ok");
+    }
+  },
+};
+
+// ---------------------------------------------------------------- start
+if (app) {
+  send({ cmd: "load" });
+} else {
+  document.body.classList.add("demo");
+  window.aadi.loaded({
+    values: { mode: "wake_word", hotkey: "ctrl+alt+a", mute_hotkey: "ctrl+alt+m", wake_word: "hey aadi", sounds: true,
+      barge_in: true, aec: true, input_device: "", output_device: "", stt_model: "nemo-parakeet-tdt-0.6b-v3",
+      tts_model: "hf://gradium/phonon-31m-en", voice: "Easton", speed: 0, backend: "direct",
+      provider: "groq", model: "openai/gpt-oss-120b", notch: true, glass: "refract", tray: true },
+    providers: { groq: { model: "openai/gpt-oss-120b", key_env: "GROQ_API_KEY", key_set: true },
+      openai: { model: "gpt-5-mini", key_env: "OPENAI_API_KEY", key_set: false },
+      anthropic: { model: "claude-haiku-5-5", key_env: "ANTHROPIC_API_KEY", key_set: false },
+      custom: { model: "", key_env: "CUSTOM_LLM_API_KEY", key_set: false } },
+    devices: { inputs: ["Microphone Array (Intel Smart Sound)"], outputs: ["Speakers (Realtek Audio)", "Headphones (WH-1000XM5)"] },
+    voices: [{ name: "Easton", gender: "male" }, { name: "Harper", gender: "female" }],
+    config_path: "E:\\aadi\\config.toml",
+  });
+  const tab = new URLSearchParams(location.search).get("tab");
+  if (tab) showTab(tab);
+}
+</script>
+</body>
+</html>

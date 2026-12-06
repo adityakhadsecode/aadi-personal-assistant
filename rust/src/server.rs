@@ -4,20 +4,35 @@
 //! JSON control messages, binary frames are raw little-endian f32 mono PCM:
 //!
 //! core -> brain
-//!   {"type":"hello", protocol, input, input_rate, output, output_rate, mic_rate, tts_rate, barge_in}
-//!   {"type":"speech_start","barge_in":bool}   then binary mic audio (mic_rate) until speech_end
+//!   {"type":"hello", protocol, input, input_rate, output, output_rate, mic_rate, tts_rate, barge_in,
+//!    mode, hotkey, mute_hotkey, tray}
+//!   {"type":"activation","mode","muted"}      right after hello, and whenever it changes (tray, mute key)
+//!   {"type":"mic","open":bool,"source"}       a one-shot mic (talk key / listen) opened or closed
+//!   {"type":"speech_start","barge_in":bool,"source":"hands_free"|"hotkey"|"listen"}
+//!                                             then binary mic audio (mic_rate) until speech_end
 //!   {"type":"pause"} / {"type":"resume"}      silence long enough to transcribe early / speech again
 //!   {"type":"speech_end","speech_ms","total_ms","forced"}
 //!   {"type":"barge_in","id","played","played_ms"}   speaker already flushed
 //!   {"type":"play_done","id","played","played_ms"}  the whole reply was played
 //!   {"type":"stopped","id","played","played_ms"}    answer to "stop"
+//!   {"type":"quit"}                                 the user chose Quit in the tray
+//!   {"type":"ui_action","action":"approve"|"deny"}  a click on the notch's Allow / Deny
 //!   {"type":"error","message"} / {"type":"pong"}
 //!
 //! brain -> core
 //!   {"type":"play_start","id":N}  then binary TTS audio (tts_rate)
 //!   {"type":"play_end","id":N}
 //!   {"type":"stop"}
+//!   {"type":"listen","timeout_ms":N?}   open the mic for one answer (after a question)
+//!   {"type":"status","state":"idle"|"listening"|"thinking"|"speaking"|"asking"}   for the tray
+//!   {"type":"ui","event":..., ...}      for the notch, passed through as is: heard {text}, say {text},
+//!                                       tool {name}, ask {question, detail}, answered {allow},
+//!                                       notice {text}, catalog {voices, voice, backend}
+//!   {"type":"shutdown"}                 exit aadi-core
 //!   {"type":"ping"}
+//!   {"type":"test_say","wav":PATH}      tests: play a WAV into the scripted mic now
+//!   {"type":"test_key","action":"down"|"up"|"tap"|"mute"}   tests: press a key
+//!   (both are refused unless the mic is scripted: --mic-script or --mic-feed)
 //!
 //! Only loopback peers are accepted, and any handshake with an Origin header is
 //! refused, so a web page in a browser cannot listen to the mic or make Aadi talk.
@@ -25,6 +40,7 @@
 use std::net::SocketAddr;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -37,8 +53,12 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tokio_tungstenite::tungstenite::{http, Message};
 
 use crate::engine::{Command, EngineInfo, Event};
+use crate::ui::{UiHandle, UiUpdate};
 
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 3;
+
+/// How long the brain gets to exit by itself after the tray's Quit.
+const QUIT_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -46,7 +66,17 @@ enum ClientMsg {
     PlayStart { id: u64 },
     PlayEnd { id: u64 },
     Stop,
+    Listen {
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    Status { state: String },
+    Shutdown,
     Ping,
+    TestSay { wav: String },
+    TestKey { action: String },
+    /// For the notch; the core doesn't look inside.
+    Ui(serde_json::Map<String, serde_json::Value>),
 }
 
 struct Bridge {
@@ -55,9 +85,20 @@ struct Bridge {
     info: EngineInfo,
     once: bool,
     shutdown: Notify,
+    ui: Option<UiHandle>,
 }
 
 impl Bridge {
+    fn ui(&self, update: UiUpdate) {
+        if let Some(ui) = &self.ui {
+            ui.send(update);
+        }
+    }
+
+    fn has_client(&self) -> bool {
+        self.current.lock().expect("client lock").is_some()
+    }
+
     fn command(&self, cmd: Command) {
         let _ = self.commands.lock().expect("commands lock").send(cmd);
     }
@@ -90,7 +131,7 @@ fn encode(event: Event) -> Message {
             }
             return Message::binary(bytes);
         }
-        Event::SpeechStart { barge_in } => json!({"type": "speech_start", "barge_in": barge_in}),
+        Event::SpeechStart { barge_in, source } => json!({"type": "speech_start", "barge_in": barge_in, "source": source}),
         Event::Pause => json!({"type": "pause"}),
         Event::Resume => json!({"type": "resume"}),
         Event::SpeechEnd { speech_ms, total_ms, forced } => {
@@ -105,6 +146,10 @@ fn encode(event: Event) -> Message {
         Event::Stopped { id, played, played_ms } => {
             json!({"type": "stopped", "id": id, "played": played, "played_ms": played_ms})
         }
+        Event::Mic { open, source } => json!({"type": "mic", "open": open, "source": source}),
+        Event::Activation { mode, muted } => json!({"type": "activation", "mode": mode, "muted": muted}),
+        Event::Quit => json!({"type": "quit"}),
+        Event::ToBrain(msg) => msg,
     };
     Message::text(v.to_string())
 }
@@ -119,11 +164,20 @@ pub async fn serve(
     commands: Sender<Command>,
     events: UnboundedReceiver<Event>,
     once: bool,
+    ui: Option<UiHandle>,
 ) -> Result<()> {
     let listener = TcpListener::bind(addr).await.with_context(|| format!("listening on {addr} (is aadi-core already running?)"))?;
     println!("aadi-core listening on ws://{addr}");
     tracing::info!("listening on ws://{addr}");
-    run(listener, info, commands, events, once).await
+    tokio::select! {
+        result = run(listener, info, commands, events, once, ui) => result,
+        // Ctrl+C in the console reaches every process in it: exit cleanly so
+        // the tray icon is removed.
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("Ctrl+C: stopping");
+            Ok(())
+        }
+    }
 }
 
 async fn run(
@@ -132,13 +186,40 @@ async fn run(
     commands: Sender<Command>,
     mut events: UnboundedReceiver<Event>,
     once: bool,
+    ui: Option<UiHandle>,
 ) -> Result<()> {
-    let bridge = Arc::new(Bridge { current: Mutex::new(None), commands: Mutex::new(commands), info, once, shutdown: Notify::new() });
+    let bridge = Arc::new(Bridge {
+        current: Mutex::new(None),
+        commands: Mutex::new(commands),
+        info,
+        once,
+        shutdown: Notify::new(),
+        ui,
+    });
 
     let router = {
         let bridge = bridge.clone();
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
+                match &event {
+                    Event::Mic { open, .. } => bridge.ui(UiUpdate::Mic(*open)),
+                    Event::Activation { mode, muted } => bridge.ui(UiUpdate::Activation { mode: *mode, muted: *muted }),
+                    Event::Quit => {
+                        tracing::info!("quit from the tray");
+                        if bridge.has_client() {
+                            bridge.send(encode(event));
+                            let bridge = bridge.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(QUIT_GRACE).await;
+                                bridge.shutdown.notify_one();
+                            });
+                        } else {
+                            bridge.shutdown.notify_one();
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
                 bridge.send(encode(event));
             }
         })
@@ -193,6 +274,7 @@ async fn handle(bridge: Arc<Bridge>, stream: TcpStream, peer: SocketAddr, id: u6
     }
     tracing::info!("brain connected (client {id}, {peer})");
     bridge.command(Command::ClientConnected);
+    bridge.ui(UiUpdate::Brain(Some("idle".into())));
 
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
@@ -220,9 +302,25 @@ async fn handle(bridge: Arc<Bridge>, stream: TcpStream, peer: SocketAddr, id: u6
                 Ok(ClientMsg::PlayStart { id }) => bridge.command(Command::PlayStart { id }),
                 Ok(ClientMsg::PlayEnd { id }) => bridge.command(Command::PlayEnd { id }),
                 Ok(ClientMsg::Stop) => bridge.command(Command::Stop),
+                Ok(ClientMsg::Listen { timeout_ms }) => {
+                    bridge.command(Command::Listen { timeout: timeout_ms.map(Duration::from_millis) })
+                }
+                Ok(ClientMsg::Status { state }) => bridge.ui(UiUpdate::Brain(Some(state))),
+                Ok(ClientMsg::Ui(event)) => bridge.ui(UiUpdate::BrainEvent(serde_json::Value::Object(event))),
+                Ok(ClientMsg::Shutdown) => {
+                    tracing::info!("the brain asked aadi-core to exit");
+                    bridge.shutdown.notify_one();
+                }
                 Ok(ClientMsg::Ping) => {
                     let _ = tx.send(Message::text(r#"{"type":"pong"}"#));
                 }
+                Ok(ClientMsg::TestSay { wav }) => bridge.command(Command::TestSay(wav.into())),
+                Ok(ClientMsg::TestKey { action }) => match crate::activation::KeyAction::parse(&action) {
+                    Ok(action) => bridge.command(Command::TestKey(action)),
+                    Err(e) => {
+                        let _ = tx.send(error_msg(e));
+                    }
+                },
                 Err(e) => {
                     let _ = tx.send(error_msg(format!("bad message: {e}")));
                 }
@@ -252,6 +350,7 @@ async fn handle(bridge: Arc<Bridge>, stream: TcpStream, peer: SocketAddr, id: u6
     if was_current {
         tracing::info!("brain disconnected (client {id})");
         bridge.command(Command::ClientGone);
+        bridge.ui(UiUpdate::Brain(None));
         if bridge.once {
             bridge.shutdown.notify_one();
         }
@@ -264,7 +363,6 @@ async fn handle(bridge: Arc<Bridge>, stream: TcpStream, peer: SocketAddr, id: u6
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -276,7 +374,12 @@ mod tests {
             output_rate: 48_000,
             mic_rate: 16_000,
             tts_rate: 24_000,
+            aec: false,
             barge_in: true,
+            mode: crate::config::Mode::PushToTalk,
+            hotkey: "ctrl+alt+a".into(),
+            mute_hotkey: String::new(),
+            tray: false,
         }
     }
 
@@ -285,7 +388,7 @@ mod tests {
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (ev_tx, ev_rx) = unbounded_channel();
-        tokio::spawn(run(listener, info(), cmd_tx, ev_rx, false));
+        tokio::spawn(run(listener, info(), cmd_tx, ev_rx, false, None));
         (url, cmd_rx, ev_tx)
     }
 
@@ -302,6 +405,7 @@ mod tests {
         assert_eq!(hello["type"], "hello");
         assert_eq!(hello["protocol"], PROTOCOL);
         assert_eq!(hello["tts_rate"], 24_000);
+        assert_eq!(hello["mode"], "push_to_talk");
         assert!(matches!(next_command(&cmd_rx), Command::ClientConnected));
 
         ws.send(Message::text(r#"{"type":"play_start","id":7}"#)).await.unwrap();
@@ -322,6 +426,24 @@ mod tests {
         assert_eq!((barge["type"].as_str(), barge["played"].as_u64()), (Some("barge_in"), Some(4800)));
         let audio = ws.next().await.unwrap().unwrap().into_data();
         assert_eq!(&audio[..], &[0, 0, 128, 63, 0, 0, 0, 0]);
+
+        ws.send(Message::text(r#"{"type":"listen","timeout_ms":1500}"#)).await.unwrap();
+        assert!(matches!(next_command(&cmd_rx), Command::Listen { timeout: Some(t) } if t == Duration::from_millis(1500)));
+        ws.send(Message::text(r#"{"type":"listen"}"#)).await.unwrap();
+        assert!(matches!(next_command(&cmd_rx), Command::Listen { timeout: None }));
+
+        ev_tx.send(Event::SpeechStart { barge_in: false, source: crate::activation::Source::Hotkey }).unwrap();
+        let start: serde_json::Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!((start["type"].as_str(), start["source"].as_str()), (Some("speech_start"), Some("hotkey")));
+        ev_tx.send(Event::Activation { mode: crate::config::Mode::WakeWord, muted: true }).unwrap();
+        let act: serde_json::Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!((act["mode"].as_str(), act["muted"].as_bool()), (Some("wake_word"), Some(true)));
+
+        ev_tx.send(Event::ToBrain(json!({"type": "ui_action", "action": "deny"}))).unwrap();
+        let action: serde_json::Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!((action["type"].as_str(), action["action"].as_str()), (Some("ui_action"), Some("deny")));
+        // Notch events are accepted (and need no answer).
+        ws.send(Message::text(r#"{"type":"ui","event":"say","text":"Hello"}"#)).await.unwrap();
 
         ws.send(Message::text(r#"{"type":"nonsense"}"#)).await.unwrap();
         let err: serde_json::Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
@@ -357,5 +479,22 @@ mod tests {
         ev_tx.send(Event::Pause).unwrap();
         let msg = second.next().await.unwrap().unwrap();
         assert!(msg.to_text().unwrap().contains("pause"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // the std receiver blocks a thread
+    async fn tray_quit_asks_the_brain_then_stops() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let (ev_tx, ev_rx) = unbounded_channel();
+        let server = tokio::spawn(run(listener, info(), cmd_tx, ev_rx, false, None));
+        let (mut ws, _) = connect_async(&url).await.unwrap();
+        ws.next().await.unwrap().unwrap(); // hello
+        ev_tx.send(Event::Quit).unwrap();
+        let quit = ws.next().await.unwrap().unwrap();
+        assert!(quit.to_text().unwrap().contains("quit"));
+        // The brain answers with shutdown; the server stops.
+        ws.send(Message::text(r#"{"type":"shutdown"}"#)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), server).await.expect("server stopped").unwrap().unwrap();
     }
 }

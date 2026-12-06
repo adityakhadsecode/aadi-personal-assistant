@@ -1,6 +1,7 @@
 //! Audio device access. Everything that runs inside a cpal callback must be
 //! lock-free and allocation-free: ring buffers and atomics only.
 
+pub mod aec;
 pub mod capture;
 pub mod devices;
 pub mod playback;

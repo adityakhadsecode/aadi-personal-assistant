@@ -9,9 +9,29 @@ import httpx2
 import openai
 from openai import AsyncOpenAI
 
-from .base import ChatMessage, LLMConnector, LLMError, RateLimitedError, parse_retry_after
+from .base import ChatMessage, LLMConnector, LLMError, RateLimitedError, ToolCall, ToolSpec, parse_retry_after
 
 TokenParam = Literal["max_completion_tokens", "max_tokens"]
+
+
+def to_openai(m: ChatMessage) -> dict[str, Any]:
+    if m.role == "tool":
+        return {"role": "tool", "tool_call_id": m.tool_call_id, "content": m.content}
+    msg: dict[str, Any] = {"role": m.role, "content": m.content}
+    if m.tool_calls:
+        msg["content"] = m.content or None
+        msg["tool_calls"] = [
+            {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments or "{}"}}
+            for c in m.tool_calls
+        ]
+    return msg
+
+
+def tool_param(tools: Sequence[ToolSpec]) -> list[dict[str, Any]]:
+    return [
+        {"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.parameters}}
+        for t in tools
+    ]
 
 
 class OpenAICompatConnector(LLMConnector):
@@ -47,13 +67,17 @@ class OpenAICompatConnector(LLMConnector):
             http_client=http_client,
         )
 
-    async def stream(self, messages: Sequence[ChatMessage]) -> AsyncIterator[str]:
+    async def stream(self, messages: Sequence[ChatMessage], tools: Sequence[ToolSpec] = ()) -> AsyncIterator[str | ToolCall]:
         request: dict[str, Any] = {
             "model": self.model,
-            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "messages": [to_openai(m) for m in messages],
             "stream": True,
             self._token_param: self._max_output_tokens,
         }
+        if tools:
+            request["tools"] = tool_param(tools)
+            request["tool_choice"] = "auto"
+        calls: dict[int, dict[str, str]] = {}  # streamed in pieces, keyed by index
         if self._temperature is not None:
             request["temperature"] = self._temperature
         if self._reasoning_effort is not None:
@@ -67,9 +91,20 @@ class OpenAICompatConnector(LLMConnector):
                 async for chunk in response:
                     if not chunk.choices:
                         continue
-                    delta = chunk.choices[0].delta.content
-                    if delta:
-                        yield delta
+                    delta = chunk.choices[0].delta
+                    if delta.content:
+                        yield delta.content
+                    for part in delta.tool_calls or ():
+                        call = calls.setdefault(part.index, {"id": "", "name": "", "arguments": ""})
+                        if part.id:
+                            call["id"] = part.id
+                        if part.function is not None:
+                            call["name"] += part.function.name or ""
+                            call["arguments"] += part.function.arguments or ""
+            for index in sorted(calls):
+                call = calls[index]
+                if call["name"]:
+                    yield ToolCall(call["id"] or f"call_{index}", call["name"], call["arguments"] or "{}")
         except openai.RateLimitError as exc:
             retry_after = parse_retry_after(exc.response.headers.get("retry-after"))
             hint = f" Try again in {retry_after:.0f}s." if retry_after else ""

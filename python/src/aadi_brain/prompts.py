@@ -3,6 +3,8 @@ free tier has tight tokens-per-minute limits."""
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from .config import Settings
 from .core.context import INTERRUPT_MARK
 
@@ -49,15 +51,50 @@ def agent_rules(settings: Settings) -> str:
             "settings, say exactly what you will do and wait for the user to say yes.",
             "- If the user denies a command, do not retry it in another form; say you did not do it.",
             "- After using a tool, tell the user the result in one short sentence.",
+            *(
+                ["- For volume, media, apps, YouTube playback, windows, clipboard, brightness, battery and power, "
+                 "use the volume, media, apps, clipboard and system tools instead of the terminal. "
+                 "Never guess YouTube video IDs; use apps with action=\"play_youtube\"."]
+                if "aadi" in settings.agent.toolsets
+                else []
+            ),
         ]
     )
 
 
-def build_system_prompt(settings: Settings) -> str:
-    """System prompt for the direct (no tools) backend."""
-    lines = [persona(settings), voice_rules(settings)]
-    lines.append(
-        "- You cannot run commands or control the laptop in this mode. If asked to, "
-        "say that ability is not switched on yet."
+def tool_rules() -> str:
+    return "\n".join(
+        [
+            "- Use your tools to control the laptop (volume, media, apps and windows, YouTube playback, clipboard, "
+            "brightness, battery, power) and to look things up. Call a tool instead of describing steps.",
+            "- To play a song or video on YouTube, call apps with action=\"play_youtube\" (never invent a watch?v= ID). "
+            "Pass browser=\"edge\" or \"chrome\" when the user asks for a specific browser.",
+            "- After a tool, say the result in one short sentence. If it failed, say so plainly.",
+            "- If the user says no to an action, don't do it another way; say you didn't.",
+        ]
     )
+
+
+def build_system_prompt(settings: Settings, *, tools: bool = False) -> str:
+    """System prompt for the direct backend."""
+    lines = [persona(settings), voice_rules(settings)]
+    if tools:
+        lines.append(tool_rules())
+    else:
+        lines.append(
+            "- You cannot run commands or control the laptop in this mode. If asked to, "
+            "say that ability is not switched on yet."
+        )
     return "\n".join(lines)
+
+
+def now_line() -> str:
+    """Current local date and time, added to each request (the model has no clock)."""
+    now = datetime.now().astimezone()
+    # The UTC offset, not the zone's name: Windows names ("Sri Lanka Standard
+    # Time") get read out loud in every time answer.
+    offset = now.strftime("%z")
+    return (
+        f"Current local time: {now:%A %d %B %Y, %H:%M} (UTC{offset[:3]}:{offset[3:]}). "
+        "Answer time and date questions from this; no tool is needed."
+    )

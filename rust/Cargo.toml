@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aec3 = "0.4.0"
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 cpal = "0.18.2"
@@ -13,8 +14,18 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "t
 ringbuf = "0.6.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tokio-tungstenite = "0.30.0"
 toml = "1.2.3"
+toml_edit = "=0.25.19"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+# Tray icon and global hotkeys (ui.rs), notch and settings windows (notch/: tao + wry, the
+# window and WebView2 layers of Tauri). Pinned below releases newer than two weeks.
+global-hotkey = "0.10.0"
+tao = "=0.37.3"
+tray-icon = "0.26.1"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+wry = "=0.57.3"

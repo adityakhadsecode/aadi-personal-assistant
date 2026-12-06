@@ -4,23 +4,27 @@
 
 Aadi pairs a **Rust real-time audio engine** with a **Python sidecar** for speech, context and the agent. They talk over a local IPC bridge (WebSocket: JSON control messages + binary PCM frames).
 
-1. **Rust Audio & Barge-In Core (`aadi-core`)**: lock-free full-duplex mic/speaker I/O (`cpal` + `ringbuf`), resampling, Silero VAD (`ort`), barge-in controller (playback flush in one device period, measured 5–11 ms) and the WebSocket server the brain connects to. Later: hotkeys/tray and AEC.
+1. **Rust Audio & Barge-In Core (`aadi-core`)**: lock-free full-duplex mic/speaker I/O (`cpal` + `ringbuf`), resampling, WebRTC AEC3 echo cancellation (`aec.rs`), Silero VAD (`ort`), barge-in controller (playback flush in one device period, measured 5–11 ms), the mic gate for the activation modes, global hotkeys, the tray icon and the WebSocket server the brain connects to.
 2. **Local Speech Layer (`aadi-brain`)**: `nvidia/parakeet-tdt-0.6b-v3` STT (via `onnx-asr`) + `gradium/phonon-31m-en` streaming TTS (via `ptts`).
 3. **Orchestration & Context Layer (`aadi-brain`)**: turn state machine + spoken-cursor context preservation.
-4. **Agent & Execution Layer**: `NousResearch/hermes-agent` running in its own Python, plus the LLM connectors (`groq` default, `openai`, `anthropic`, `custom`) and Windows tools.
+4. **Agent & Execution Layer**: `NousResearch/hermes-agent` running in its own Python, plus the LLM connectors (`groq` default, `openai`, `anthropic`, `custom`) and Aadi's own Windows tools (`tools/`), which both backends can call.
 
 ```mermaid
 flowchart TD
     subgraph Rust["Rust Core (aadi-core) — Real-Time Audio"]
         Mic["Microphone (cpal, device rate)"] --> RS["Resample to 16 kHz"]
-        RS --> VAD["Silero VAD v6.2.3 (ort) + Segmenter"]
-        AEC["AEC (planned, for open speakers)"] -.-> VAD
-        VAD -- "Sustained speech while Aadi talks" --> BargeIn["Barge-In Controller"]
-        BargeIn -- "1. Flush Ring Buffer" --> Playback["Playback Ring Buffer (cpal)"]
+        RS --> AEC["WebRTC AEC3 (aec.rs)"]
+        Playback["Playback Ring Buffer (cpal)"] -- "Speaker Reference" --> AEC
+        AEC --> VAD["Silero VAD v6.2.3 (ort) + Segmenter"]
+        VAD --> Gate["Mic Gate (activation.rs): push to talk / always on / wake word, mute"]
+        Keys["Global Hotkeys + Tray Icon (ui.rs)"] -- "talk key, mute key, menu" --> Gate
+        Gate -- "Sustained speech while Aadi talks" --> BargeIn["Barge-In Controller"]
+        BargeIn -- "1. Flush Ring Buffer" --> Playback
         Playback --> Spk["Speakers / Headphones"]
     end
 
-    VAD -- "speech_start / pause / speech_end + 16 kHz PCM" --> IPC["WebSocket 127.0.0.1:8765 (JSON + binary f32)"]
+    Gate -- "speech_start {source} / pause / speech_end + 16 kHz PCM, mic, activation" --> IPC["WebSocket 127.0.0.1:8765 (JSON + binary f32)"]
+    IPC -- "status (tray colour), listen" --> Keys
     BargeIn -- "2. barge_in + played samples" --> IPC
 
     subgraph Python["Python Sidecar (aadi-brain) — Speech & Context"]
@@ -30,14 +34,15 @@ flowchart TD
         Ctx --> Agent["Agent Backend (direct LLM or Hermes worker)"]
         Agent -- "Streaming Tokens" --> Chunker["Sentence / Clause Chunker"]
         Chunker --> TTS["TTS: phonon-31m-en (ptts, 24 kHz)"]
+        Agent <--> AadiTools["Aadi tools: volume, media, apps, clipboard, web_search, system"]
     end
 
     subgraph Hermes["Aadi's Hermes Agent v0.23.6 (own Python 3.14, own HERMES_HOME)"]
         Worker["aadi worker: run_agent.AIAgent"] <--> LLM["LLM Connectors (Groq / OpenAI / Anthropic / Custom)"]
-        Worker <--> Tools["Tools: terminal (Git Bash), memory; skills optional"]
+        Worker <--> Tools["Tools: terminal (Git Bash), memory; aadi stand-ins; skills optional"]
     end
 
-    Agent <-- "stdio JSON lines: run / delta / tool / approve / interrupt / heard" --> Worker
+    Agent <-- "stdio JSON lines: run / delta / tool / approve / call / result / interrupt / heard" --> Worker
     TTS -- "play_start + 24 kHz PCM + play_end" --> IPC
     IPC -- "Resample to device rate" --> Playback
 ```
@@ -48,16 +53,17 @@ flowchart TD
 
 | Layer | Component / Model | Role & Notes |
 | :--- | :--- | :--- |
-| **Audio & Barge-In Core** | **Rust 2024** (`cpal` 0.18, `ringbuf` 0.6, `ort` 2.0.0-rc.15, `tokio` 1.54 + `tokio-tungstenite` 0.30, `hound`) | GIL-free full-duplex audio, VAD, instant playback flush, WebSocket server; later hotkeys/tray |
+| **Audio & Barge-In Core** | **Rust 2024** (`cpal` 0.18, `ringbuf` 0.6, `ort` 2.0.0-rc.15, `tokio` 1.54 + `tokio-tungstenite` 0.30, `hound`) | GIL-free full-duplex audio, VAD, instant playback flush, WebSocket server; `global-hotkey` 0.10 + `tray-icon` 0.26 (+ `windows-sys` 0.61 for the message loop) for hotkeys and the tray |
 | **Sidecar** | **Python 3.12** via `uv` (`asyncio`) | Speech models, context, LLM connectors, Hermes bridge |
 | **Target Hardware** | Intel i7-12700H + Iris Xe iGPU, no NVIDIA GPU | CPU first; OpenVINO / DirectML as options |
 | **Agent Backend** | [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent) v0.23.6, Aadi's own install at `%LOCALAPPDATA%\aadi\hermes` (also its `HERMES_HOME`) | Tool calling, memory, skills. Native Windows. Uses its bundled Python 3.14 (`tools\python-*`), so aadi-brain never imports it directly |
 | **LLM Provider** | **Groq** (default `openai/gpt-oss-20b`, low reasoning effort; `llama-3.1-8b-instant` is enterprise-only now) | Connectors: `groq`, `openai`, `anthropic`, `custom` (any OpenAI-compatible URL). SDKs: `openai` 3.x, `anthropic` 2.x (both on `httpx2`) |
 | **Speech-to-Text** | [`nvidia/parakeet-tdt-0.6b-v3`](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) through [`onnx-asr`](https://github.com/istupakov/onnx-asr) | `load_model("nemo-parakeet-tdt-0.6b-v3", quantization="int8")`, takes float32 numpy arrays (8–48 kHz, resampled inside). CPU with 6 threads; DirectML was ~6x slower and OpenVINO fails on this model |
 | **Text-to-Speech** | [`gradium/phonon-31m-en`](https://huggingface.co/gradium/phonon-31m-en) through [`ptts`](https://pypi.org/project/ptts/) | Rust runtime, GGUF `q8`/`q4k`, abi3 Windows wheel (needs AVX2, the 12700H has it). `tts.stream()` yields 80 ms float32 chunks at 24 kHz; leaving the `with` block stops generation (barge-in). 102 catalog voices (37 English), Apache 2.0. `speed` maps to the model's `duration_delta` condition |
-| **VAD & Activation** | Silero VAD v6.2.3 (ONNX, MIT) in aadi-core, ~0.4 ms per 32 ms frame on one thread | Activation modes `push_to_talk`, `always_on`, `wake_word` ("Hey Aadi") arrive in Phase 5; the Phase 4 voice loop always listens |
-| **AEC** | Not built yet (WebRTC AEC or the Windows communications-mode DSP) | Needed for barge-in on open laptop speakers; until then use a headset or set `[vad] barge_in = false` |
-| **OS Control** | Hermes `terminal` tool (Git Bash; PowerShell via `powershell.exe -Command`) + later custom skills | Every command Hermes flags as dangerous waits for the user's yes |
+| **VAD & Activation** | Silero VAD v6.2.3 (ONNX, MIT) in aadi-core, ~0.4 ms per 32 ms frame on one thread | Activation modes `push_to_talk` (default, Ctrl+Alt+A), `always_on` (Ctrl+Alt+M mutes), `wake_word` ("Hey Aadi", matched on the transcript); see 3.7 |
+| **AEC** | **WebRTC AEC3** in pure Rust (`aec3` 0.4, `audio/aec.rs`) | Taps rendered speaker samples in `playback.rs`, cancels echo at 16 kHz before Silero VAD and Parakeet STT (NS/AGC off to keep natural speech). Auto-skipped on headphones/earbuds; HMM transparent mode handles wired headphones on a generic speaker jack |
+| **Notch & Settings UI** | **`tao` + `wry` (WebView2)** in `aadi-core` (`rust/src/notch/`, `rust/ui/*.html`) | Top-edge Liquid Glass notch (black top fading into real WebGL refracted backdrop via `WDA_EXCLUDEFROMCAPTURE`, or `"frosted"`), 30 Hz live mic/TTS levels, captions, Allow/Deny approval card, and dark-Mica Settings window editing `config.toml` & `.env` |
+| **OS Control** | Aadi's tools (`tools/`: ctypes + Core Audio COM, Start menu app list, Wikipedia API) for both backends; Hermes `terminal` (Git Bash; PowerShell via `powershell.exe -Command`) | Every command Hermes flags as dangerous, and sleep/restart/shut down, wait for the user's yes |
 
 ### Corrections from the first draft
 - **STT runtime:** `pytorch_cpu` (NeMo) is dropped. NeMo is heavy and awkward on Windows, and `onnx-asr` covers Parakeet v3 directly. The setting is now `quantization` + `provider`.
@@ -104,7 +110,7 @@ The voice loop (`voice/loop.py`) runs `idle` → `listening` → `thinking` → 
    | "Tell me a long story about the first computers..." | 168 ms | 657 ms | 737 ms |
    | "Wait, stop. Just tell me what year it was built." | 57 ms | 476 ms | 555 ms |
 
-   So Aadi starts answering ~1.1–1.4 s after the user's last word, 600 ms of which is the end-of-turn wait. On Hermes the first token of a first turn took 4.9 s (one 2.8K-token request).
+   So Aadi starts answering ~1.1–1.4 s after the user's last word, 600 ms of which is the end-of-turn wait. On Hermes the first token of a first turn took 4.9 s (one 2.8K-token request). The Phase 6 QA runs (3.9) repeat these numbers over more turns.
 
 ### 3.2 Local Speech Pipeline (built in Phase 3, CPU)
 - **STT** (`speech/stt_parakeet.py`): VAD-segmented speech (with `vad.preroll_ms` pre-roll) → `ParakeetSTT.atranscribe(pcm, 16000)`. int8 ONNX on the CPU, 6 threads.
@@ -131,7 +137,8 @@ The voice loop (`voice/loop.py`) runs `idle` → `listening` → `thinking` → 
 - **Aadi's own Hermes.** The only Hermes on the laptop is Aadi's: v0.23.6 at `%LOCALAPPDATA%\aadi\hermes`, which is also its `HERMES_HOME` (memory, skills, sessions, `SOUL.md`). The user env var `HERMES_HOME` points there, so the `hermes` command manages Aadi too. aadi-brain writes Aadi's identity into `SOUL.md` on first start (only over the stock Hermes text, never over edits).
 - **Worker.** aadi-brain starts `agent/hermes_worker.py` under Hermes's bundled Python (cwd = Hermes source dir) and talks JSON lines over stdio:
   - in: `run`, `interrupt`, `heard`, `approval`, `reset`, `shutdown`
-  - out: `ready`, `delta`, `tool` (start/done), `approve`, `final` (with token usage), `error`, `fatal`
+  - out: `ready`, `delta`, `tool` (start/done), `approve`, `final` (with this turn's token usage), `error`, `fatal`
+  - Hermes puts its running session totals in each result (`prompt_tokens` and the rest keep growing across `reset`), so the worker sends the change since the previous turn. Measured: ~2.83–2.92K prompt tokens per plain turn, and the history really is cleared by `reset`.
   - The worker keeps the real stdin/stdout private to the protocol; Hermes output goes to `logs/hermes-worker.log`, and commands Aadi runs get an empty stdin.
   - Settings travel in an env var as JSON; the API key travels only as the *name* of its env var.
 - **Startup.** ~8 s warm (45 s on the very first run, while Hermes compiles caches). The worker runs one `echo` through the terminal tool before `ready`, because Hermes builds its shell environment on first use (measured ~20 s).
@@ -154,6 +161,7 @@ The voice loop (`voice/loop.py`) runs `idle` → `listening` → `thinking` → 
   | + skills (44 bundled skills in the index) | ~5,500 |
 
 - With the default, a one-tool turn fits. Back-to-back tool turns can still hit the limit; Hermes then waits ~5 s and retries (seen in testing).
+- Plain Hermes turns hit it too: about three a minute fit. In the Phase 6 QA run, four turns used ~11.9K tokens in 35 s and the fifth waited 15.8 s for its first token. Hermes retries silently and only reports a wait every 30 s, so `HermesBackend` says "One moment." when a turn has produced nothing for 6 s (once per turn; Hermes's slowest normal start is ~4 s). The direct backend still names the rate limit, because it sees the 429 itself.
 - Ways up when needed: hide unneeded bundled skills with `skills.disabled` in Aadi's `config.yaml` before enabling `skills`; route small talk through the direct backend (~300 tokens) and only actions through Hermes; or a paid Groq tier.
 
 ### 3.5 Safety Gate (built)
@@ -171,13 +179,80 @@ The voice loop (`voice/loop.py`) runs `idle` → `listening` → `thinking` → 
 
   | direction | message |
   | :--- | :--- |
-  | core → brain | `hello` (protocol, devices and rates, barge-in on/off) |
-  | core → brain | `speech_start {barge_in}`, then binary mic audio, `pause`, `resume`, `speech_end {speech_ms, total_ms, forced}` |
+  | core → brain | `hello` (protocol 2, devices and rates, barge-in on/off, mode, hotkeys, tray on/off) |
+  | core → brain | `speech_start {barge_in, source}` (`hands_free`, `hotkey` or `listen`), then binary mic audio, `pause`, `resume`, `speech_end {speech_ms, total_ms, forced}` |
   | core → brain | `barge_in {id, played, played_ms}` (speaker already flushed), `play_done {id, played}`, `stopped {id, played}` |
+  | core → brain | `activation {mode, muted}` (on connect and on every change), `mic {open, source}` (the one-shot mic of the talk key or `listen`), `quit` (tray menu) |
   | brain → core | `play_start {id}`, binary TTS audio, `play_end {id}`, `stop`, `ping` |
+  | brain → core | `listen {timeout_ms}` (open the mic for one answer), `status {state}` (tray colour), `shutdown` |
+  | brain → core | test only: `test_say {wav}` (mix a WAV into the fake mic now), `test_key {action}` (`down`, `up`, `tap`, `mute`); refused unless the mic is scripted |
 
 - "played" counts TTS samples of that reply that reached the device. A reply can span several playback segments (the approval question closes one), so the cursor tracks segments.
-- Test hooks: `aadi-core serve --mic-script "1.0:a.wav,11:b.wav"` (a fake mic that plays WAVs at set times after the brain connects), `--null-output` (a real-time clock instead of a sound card), `--record-output out.wav`, `--once` (exit when the brain leaves). `aadi-core vad file.wav` prints what the VAD finds in a recording.
+- Test hooks: `aadi-core serve --mic-script "1.0:a.wav,11:b.wav"` (a fake mic that plays WAVs at set times after the brain connects), `--key-script "0.8:down,3.4:up,14:tap,20:mute"` (the talk and mute keys on a timeline), `--mode`, `--headless` (no tray, no hotkeys), `--null-output` (a real-time clock instead of a sound card), `--record-output out.wav`, `--once` (exit when the brain leaves). `aadi-core vad file.wav` prints what the VAD finds in a recording.
+- Phase 6 hooks: `--mic-feed` (a fake mic with an empty timeline that the brain fills with `test_say` and drives with `test_key`, so a test can talk at the moment it chooses, e.g. while Aadi is speaking), `--record-mic mic.wav` (the 16 kHz mic stream before the gate), `--input`/`--output` (device by part of its name), `--no-barge-in` (half duplex for one run). `aadi-core vad file.wav --over-reply --json` gives per-frame probabilities and the events, with the barge-in rule applied as if a reply were playing.
+- Exit: the brain sends `shutdown` before stopping a core it started, and Ctrl+C in the core is handled, so the tray icon is always removed. Tray **Quit** sends `quit` to the brain, which exits and shuts the core down; the core stops by itself after 3 s if the brain doesn't.
+
+### 3.7 Activation, Tray and Tools (built in Phase 5)
+- **Mic gate** (`activation.rs`, in the engine thread). The VAD always runs; the gate decides which utterances reach the brain.
+  - `push_to_talk`: closed unless the talk key or the brain's `listen` opened it. Holding the key keeps the utterance going through silences (`Segmenter::set_hold`) and releasing it ends the turn at once. A tap (< 350 ms, no speech yet) opens it for one utterance or `listen_timeout_s` (8 s). The key over a reply is a barge-in.
+  - `always_on`: open unless muted (Ctrl+Alt+M or the tray).
+  - `wake_word`: open like `always_on`, but hands-free speech over a reply never flushes it: only the transcript can tell whether it was meant for Aadi.
+  - Earcons are mixed into the playback ring between replies only: 660→880 Hz when the mic opens, 880→660 Hz when it closes, falling and rising pairs for mute and unmute.
+- **Wake word** (`voice/wake.py`, on the transcript, so no extra model). The name has to come first (after at most two fillers: "hey", "okay so", ...) or last ("..., Aadi?"); it is cut from the request. Words are compared after a phonetic squeeze, because Parakeet writes "Aadi" as "Adi", "Audie" or "Audi". Just the name ("Hey Aadi.", or the clipped "Hey A." Parakeet sometimes gives for it) makes the brain send `listen`, which opens the mic with a tone. Utterances that don't name Aadi are logged and dropped. The talk key works in this mode too, without the name.
+  - Spelled-out forms (Phase 6): Parakeet sometimes writes the name as capitals ("A D", "R D", "RD", "ID", "A.D."). Up to three single letters in a row are joined and read by their letter sounds (A, R, I → "a"; D → "di"), so they match too.
+  - A greeting alone ("Hey.") that lasted at least 560 ms counts as the name alone: Parakeet sometimes drops a short "Aadi" entirely, and a plain "hey" is about 300 ms. It only opens the mic (with a tone); it never answers anything.
+  - Still missed: "Are you" for "Aadi" (too close to ordinary speech to accept).
+- **The floor** also covers the push-to-talk mic: while the key is held, or a one-shot mic is open, Aadi doesn't start a reply.
+- **Tray** (`ui.rs`): its own thread with a Win32 message loop (`tray-icon` and `global-hotkey` need one). Icon colour follows the brain's `status` and the gate: grey idle, green listening, amber thinking, blue speaking, violet asking, slate with a red slash when muted, hollow ring when no brain is connected. Menu: Talk, Stop speaking, Mute hands-free listening, Listening mode (switches the gate live), Quit. A hotkey another app already owns only logs a warning (Ctrl+Alt+Space was taken on this laptop).
+- **Tools** (`tools/`, a `Toolbox` with JSON-schema checking; each tool runs on a thread with a timeout, and errors go back to the model as one "Error: ..." line):
+
+  | tool | actions | how |
+  | :--- | :--- | :--- |
+  | `volume` | get, set, up, down, mute, unmute | Core Audio `IAudioEndpointVolume` through ctypes COM vtables |
+  | `media` | play_pause, next, previous, stop | media virtual keys |
+  | `apps` | open, play_youtube, switch, minimize, maximize, close, list | open: settings pages (`ms-settings:`), folders (`shell:`), URLs (optional `browser`: Edge, Chrome, Firefox, Brave), then the Start menu app list (`Get-StartApps`, cached with 60 s refresh cooldown) by fuzzy name; `play_youtube` resolves and plays the top matching YouTube video directly; windows: `EnumWindows` matched by title or exe |
+  | `clipboard` | read, write | Win32 clipboard (read capped at 1,500 characters) |
+  | `web_search` | query, show | Wikipedia search + summary API; `show=true` opens a Google search in the browser for news, weather, prices |
+  | `system` | battery, brightness, set_brightness, lock, sleep, restart, shut_down, cancel_shutdown | `GetSystemPowerStatus`, WMI, `LockWorkStation`, `shutdown.exe /t 30` (cancellable) |
+
+  - Direct backend: native function calling (OpenAI-style `tools` and Anthropic `tool_use`), up to 5 tool rounds a turn; the last round offers no tools so the model has to answer. Tool rounds stay in history with the turn.
+  - Hermes: with `"aadi"` in `[agent].toolsets`, the worker registers stand-ins in Hermes's registry. A call goes back to the brain as `call` and the brain answers `result`, so the tools always run in aadi-brain. Names Hermes already owns go in with an `aadi_` prefix (`aadi_web_search`).
+  - Confirmation: sleep, restart and shut down ask "Should I restart the laptop? Anything unsaved in open apps could be lost." through the same spoken yes/no as Hermes's safety gate. In push-to-talk mode the brain sends `listen` after the question, so the user can answer without the key.
+- **Rate limits.** A 429 with a short Retry-After (≤12 s) before any text was streamed: Aadi says "One moment, I'm being rate limited.", waits and retries (twice at most). Otherwise the turn ends with a spoken sentence ("I've hit the language model's rate limit. Please ask me again in about 20 seconds."; others for a bad key, a timeout, no connection). Errors are spoken outside the history.
+- **Web search on this Groq key** (measured): Groq's built-in `browser_search` tool is rejected for these models (requests too large for 8K tokens/min), the `compound` models aren't available, and DuckDuckGo's HTML endpoint answers scripts with a bot challenge. So: Wikipedia for facts, a browser search for anything recent.
+
+### 3.8 Acoustic Echo Cancellation & Echo Guard (built in Phases 6–7)
+1. **WebRTC AEC3 in `aadi-core` (`rust/src/audio/aec.rs`):**
+   - `Player` taps every mono sample leaving the speaker callback (speech, earcons and silence alike, and immediate zeros on `flush()`) into a lock-free reference ring buffer.
+   - `EchoCanceller` resamples the speaker reference to 16 kHz and runs pure-Rust WebRTC AEC3 (`aec3` 0.4, 10 ms frames, high-pass filter on, spectral NS and AGC2 off so Silero VAD and Parakeet receive unwarped speech).
+   - Auto-bypassed when the output device name indicates headphones/earbuds (`Headphones`, `Headset`, `Buds`, `AirPods`), and configured with AEC3's fast HMM transparent-mode classifier so wired headphones on a generic `"Speakers"` jack still pass near-end speech cleanly. Controlled by `[audio] aec = true` or `aadi-core serve --no-aec`.
+2. **Transcript Echo Guard (`is_echo` in `voice/loop.py`):**
+   - Second line of defense for residual room tail: hands-free utterances starting while Aadi's audio plays or within 0.8 s after it ends are dropped if ≥ 60% of their word pairs (or a single word) match Aadi's last 400 spoken words.
+
+### 3.9 QA and Voice Metrics (built in Phase 6)
+- **`aadi-brain qa run [names]`**: scripted conversations through the real aadi-core (virtual speaker, `--mic-feed`), Parakeet, Phonon and the configured backend. The "user" is Phonon's Harper voice (Aadi is Easton); clips are cached in `logs/qa/clips/`. Steps can wait for idle, for Aadi to be speaking (to talk over it) or for the mic to open. Each scenario has checks on the replies, timing budgets (first audio ≤ 2.5 s after end of speech, ≤ 5 s with a tool, speaker stopped ≤ 450 ms after being talked over) and on the heard text (STT of the recorded speaker output up to the cut vs the words committed to history). Writes `logs/qa/run-*/report.json` and the recordings.
+
+  | scenario | what it checks |
+  | :--- | :--- |
+  | `answer` | one question, one spoken answer |
+  | `follow_up` | a follow-up that only makes sense with the first answer |
+  | `barge_in` | talk over a long answer: Aadi stops, history keeps what was heard, the new question is answered |
+  | `push_to_talk` | speech with the key up is never heard; held and tapped key are |
+  | `wake_word` | chatter ignored, "Hey Aadi, ..." answered, "Hey Aadi" alone opens the mic |
+  | `tool` | a question that needs one of Aadi's Windows tools |
+
+- **Results** (2026-12-04, Groq `openai/gpt-oss-20b`, times after the core's `speech_end`, which comes 600 ms after the last word):
+
+  | backend | passed | first audio | barge-in | heard check |
+  | :--- | :--- | :--- | :--- | :--- |
+  | direct | 6 of 6 (`wake_word` after the fixes above) | median 626 ms over 9 plain turns (332–958 ms); 872 ms with the battery tool | speaker stopped 237 ms after the user started | history kept "...in the 1940s, built from"; the speaker had also played "vacuum" |
+  | Hermes | 2 of 3 | 4,225 ms on the first turn after launch, then 594–1,177 ms; 15.9 s once (rate limit, 3.4) | 231 ms | history one word short of the recording, the same way |
+
+  The heard-check word error (23–25%) is "1940s" vs "nineteen forties" plus that one word: the cursor rounds down, so history never claims more than was played. Hermes's first turn spends ~3.5 s inside Hermes before the request goes out (later turns ~0.5 s); a warm-up request would cost 2.8K of the 8K tokens a minute, so it isn't done.
+
+- **`aadi-brain qa echo [--speaker NAME] [--mic NAME]`**: plays ~15 s of Aadi on the real speaker with the real mic open (half duplex, always on, `--record-mic`), then reports room level, level during playback, the correlation between what was played and what the mic heard (searched over a 3 s lag window, digital silence scored as no echo), would-be barge-ins (the VAD rerun with `--over-reply`) and what the mic transcribed after playback. It prints the speaker and its volume and waits 3 s before playing. Result on the laptop speakers at 14%: the mic array sent digital silence 92% of the time, no echo found, no barge-in would have fired. Louder volumes are untested.
+- **`aadi-brain qa report [--days N] [--all]`**: `aadi-brain voice` appends one JSON line per turn, ignored utterance (noise, echo, not addressed), name-only wake, barge-in and error to `logs/voice-metrics.jsonl` (timings, counts and kinds; never what was said). The report summarizes real use: first audio with and without tools, first token, transcript time, interruptions, tools, wake word hits and misses, errors. Test sessions (scripted mic) are left out unless `--all`.
+- **`pytest -m live`** (`tests/test_live.py`, ~3 min on the free tier): direct answer, direct tool call, a Hermes call to an Aadi tool through the proxy, the Hermes safety gate on a temp folder (`rm -rf` asked, denied, file still there), Hermes keeping only the heard words after a cut, and one spoken question end to end through aadi-core. Each test skips itself when its key, Hermes or the core is missing.
 
 ---
 
@@ -195,9 +270,13 @@ aadi - personal assistant/
 │   ├── Cargo.toml
 │   └── src/
 │       ├── main.rs             # CLI: serve | vad FILE.wav | devices | meter | beep
-│       ├── config.rs           # reads [audio] [vad] [ipc] [logging]
-│       ├── engine.rs           # engine thread: mic -> VAD -> events, TTS -> speaker, barge-in
-│       ├── server.rs           # WebSocket bridge (loopback only, browsers refused)
+│       ├── config.rs           # reads [audio] [vad] [ipc] [logging] [activation] [ui]
+│       ├── engine.rs           # engine thread: mic -> VAD -> gate -> events, TTS -> speaker, barge-in, earcons
+│       ├── activation.rs       # mic gate: push to talk / always on / wake word, mute, earcons, key scripts
+│   │   ├── ui.rs               # tray icon + global hotkeys (own thread, Win32 message loop)
+│   │   ├── levels.rs           # lock-free mic/TTS RMS meters for the notch
+│   │   ├── notch/              # tao + wry WebView2 notch & settings windows, Win32 backdrop capture, TOML/.env editor
+│   │   ├── server.rs           # WebSocket bridge (loopback only, browsers refused)
 │       ├── vad.rs              # Silero VAD (ort) + utterance/barge-in segmenter
 │       └── audio/
 │           ├── mod.rs          # device picking by name
@@ -205,11 +284,14 @@ aadi - personal assistant/
 │           ├── capture.rs      # mic: level meter, MicInput ring, scripted WAV mic for tests
 │           ├── playback.rs     # ring-buffer player: flush() + played_frames(); virtual output
 │           ├── resample.rs     # streaming windowed-sinc resampler
-│           └── aec.rs          # ☐ echo cancellation
+│           └── aec.rs          # WebRTC AEC3 echo cancellation
+│   └── ui/
+│       ├── notch.html          # Liquid Glass dynamic notch (WebGL refraction shader, waveforms, orb, approval card)
+│       └── settings.html       # Dark-Mica Settings window (Listening, Voice & audio, AI model, Notch)
 └── python/                     # aadi-brain
     ├── pyproject.toml          # uv project, Python 3.12
     ├── src/aadi_brain/
-    │   ├── cli.py              # aadi-brain doctor | chat | say | hear | voices | speech-bench | voice
+    │   ├── cli.py              # aadi-brain doctor | chat | say | hear | voices | speech-bench | voice | tool | qa
     │   ├── config.py           # typed settings from config.toml + .env
     │   ├── log.py              # logging + Stopwatch latency marks
     │   ├── prompts.py          # persona (SOUL.md), voice rules, agent rules
@@ -217,7 +299,13 @@ aadi - personal assistant/
     │   ├── core/context.py     # Conversation with heard-only history
     │   ├── agent/backends.py   # DirectBackend, HermesBackend (turn / commit / approvals)
     │   ├── agent/hermes_install.py  # finds Aadi's Hermes, its Python and version
-    │   ├── agent/hermes_worker.py   # runs under Hermes's Python (stdio protocol)
+    │   ├── agent/hermes_worker.py   # runs under Hermes's Python (stdio protocol, aadi tool stand-ins)
+    │   ├── tools/__init__.py        # Tool, Toolbox, argument checks
+    │   ├── tools/winapi.py          # ctypes: keys, windows, clipboard, power, Core Audio volume
+    │   ├── tools/media.py           # volume, media
+    │   ├── tools/desktop.py         # apps (open / windows), clipboard
+    │   ├── tools/system.py          # battery, brightness, lock, sleep, restart, shut down
+    │   ├── tools/web.py             # web_search (Wikipedia, browser search)
     │   ├── speech/stt_parakeet.py   # Parakeet STT (onnx-asr)
     │   ├── speech/tts_phonon.py     # Phonon TTS (ptts), async stream with early stop
     │   ├── speech/chunker.py        # LLM text -> speakable pieces
@@ -225,9 +313,16 @@ aadi - personal assistant/
     │   ├── speech/bench.py          # TTS -> STT round-trip benchmark
     │   ├── speech_cli.py            # aadi-brain say | hear | voices | speech-bench
     │   ├── voice/link.py            # WebSocket client + starting aadi-core
-    │   ├── voice/loop.py            # voice loop: states, floor, barge-in, spoken approval
+    │   ├── voice/loop.py            # voice loop: states, floor, barge-in, spoken approval, activation
+    │   ├── voice/wake.py            # wake word matching on transcripts
     │   ├── voice/cursor.py          # spoken cursor: played samples -> heard words
+    │   ├── voice/metrics.py         # logs/voice-metrics.jsonl + the qa report summary
     │   ├── voice/vad_model.py       # downloads + checks the Silero model
-    │   └── voice_cli.py             # aadi-brain voice
-    └── tests/                  # pytest; `-m slow` runs the real speech models
+    │   ├── voice_cli.py             # aadi-brain voice
+    │   ├── qa/clips.py              # the test user's voice (Phonon Harper), cached clips, speech onset
+    │   ├── qa/scenarios.py          # scripted conversations and their checks
+    │   ├── qa/runner.py             # drives aadi-core's fed mic, times turns, checks heard text
+    │   ├── qa/echo.py               # speaker echo measurement
+    │   └── qa_cli.py                # aadi-brain qa run | echo | report
+    └── tests/                  # pytest; `-m slow` runs the real speech models, `-m live` the real services
 ```

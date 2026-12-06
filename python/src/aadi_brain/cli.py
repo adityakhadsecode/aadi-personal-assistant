@@ -7,6 +7,8 @@
     aadi-brain voices            Phonon's English voices
     aadi-brain speech-bench      TTS -> STT round trip with timings
     aadi-brain voice             talk to Aadi (starts aadi-core for mic and speakers)
+    aadi-brain tool [NAME JSON]  run one of Aadi's Windows tools by hand
+    aadi-brain qa run|echo|report   end-to-end checks (scripted conversations, speaker echo, real sessions)
 """
 
 from __future__ import annotations
@@ -69,6 +71,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     voice.add_argument("--no-spawn", action="store_true", help="connect to a running aadi-core, never start one")
 
+    tool = sub.add_parser("tool", help="run one of Aadi's Windows tools by hand (no arguments: list them)")
+    tool.add_argument("name", nargs="?")
+    tool.add_argument("args", nargs="?", default="{}", help='JSON arguments, e.g. \'{"action": "get"}\'')
+
+    from . import qa_cli
+
+    qa_cli.add_parser(sub)
+
     args = parser.parse_args(argv)
     _make_console_safe()
 
@@ -100,7 +110,43 @@ def main(argv: list[str] | None = None) -> int:
         from . import voice_cli
 
         return voice_cli.run(args, settings)
+    if args.command == "tool":
+        return run_tool(args.name, args.args)
+    if args.command == "qa":
+        return qa_cli.run(args, settings)
     return run_chat(settings)
+
+
+def run_tool(name: str | None, raw_args: str) -> int:
+    """`aadi-brain tool [NAME [JSON]]`: list the tools or run one, asking first where Aadi would."""
+    from .tools import ALL_TOOLS, Toolbox, ToolError
+
+    box = Toolbox(ALL_TOOLS)
+    if not name:
+        for tool in box.tools.values():
+            props = tool.parameters.get("properties", {})
+            actions = props.get("action", {}).get("enum")
+            print(f"  {tool.name:11s} {tool.description}")
+            if actions:
+                print(f"  {'':11s} actions: {', '.join(actions)}")
+        return 0
+    try:
+        tool, tool_args = box.prepare(name, raw_args)
+    except ToolError as exc:
+        print(f"tool error: {exc}", file=sys.stderr)
+        return 2
+    question = box.question(tool, tool_args)
+    if question:
+        try:
+            answer = input(f"  {question} [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
+            print("  not done")
+            return 1
+    result = asyncio.run(box.run(tool, tool_args))
+    print(result)
+    return 1 if result.startswith("Error:") else 0
 
 
 def _make_console_safe() -> None:
@@ -155,6 +201,8 @@ async def _stream_turn(backend: AgentBackend, user_text: str, reply: _Reply) -> 
                 reply.segment.clear()
                 allow = _ask_approval(event)
                 await backend.answer_approval(event.request, allow)
+            elif event.kind == "notice":
+                print(f"\n  [{event.text}]", flush=True)
     watch.mark("done")
     first = watch.marks.get("first_token")
     first_txt = f"first token {first:.0f} ms" if first is not None else "no text"
@@ -164,8 +212,11 @@ async def _stream_turn(backend: AgentBackend, user_text: str, reply: _Reply) -> 
 
 def _ask_approval(event: AgentEvent) -> bool:
     """Text-mode stand-in for the spoken "may I?". Anything but yes is a no."""
-    print(f"\n  [approval needed: {event.detail or 'flagged command'}]")
-    print(f"  command: {event.name}")
+    if event.text:
+        print(f"\n  [{event.name}] {event.text}")
+    else:
+        print(f"\n  [approval needed: {event.detail or 'flagged command'}]")
+        print(f"  command: {event.name}")
     try:
         answer = input("  allow? [y/N] ")
     except (EOFError, KeyboardInterrupt):
@@ -261,6 +312,10 @@ def run_doctor(settings: Settings, *, log_file: Path, ping: bool) -> int:
         healthy = False
 
     rows.append(("agent backend", settings.agent.backend))
+    if settings.agent.backend == "direct":
+        rows.append(("aadi tools", ", ".join(settings.tools.enabled) or "none"))
+    elif "aadi" in settings.agent.toolsets:
+        rows.append(("aadi tools", f"{', '.join(settings.tools.enabled)} (through Hermes)"))
     hermes = find_hermes(settings.hermes_home)
     if hermes:
         rows.append(("aadi's hermes", f"v{hermes.version or '?'} at {hermes.home}"))
@@ -291,6 +346,12 @@ def run_doctor(settings: Settings, *, log_file: Path, ping: bool) -> int:
     rows.append(("vad model", str(vad) if vad.is_file() else f"downloads on the first `voice` run to {vad}"))
     barge = "on" if settings.vad.barge_in else "off (half duplex)"
     rows.append(("voice", f"barge-in {barge}, end of turn after {settings.vad.end_of_turn_silence_ms} ms of silence"))
+    act = settings.activation
+    keys = f"talk key {act.hotkey or '(none)'}"
+    if act.mute_hotkey:
+        keys += f", mute key {act.mute_hotkey}"
+    wake = f', wake word "{act.wake_word}"' if act.mode == "wake_word" else ""
+    rows.append(("activation", f"{act.mode.replace('_', ' ')}{wake}; {keys}; tray {'on' if settings.ui.tray else 'off'}"))
 
     rows.append(("python", f"{platform.python_version()} ({sys.executable})"))
     rows.append(("log file", str(log_file)))

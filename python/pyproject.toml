@@ -25,8 +25,11 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-m 'not slow'"
-markers = ["slow: loads the real speech models (run with: uv run pytest -m slow)"]
+addopts = "-m 'not slow and not live'"
+markers = [
+    "slow: loads the real speech models (run with: uv run pytest -m slow)",
+    "live: real Groq, Hermes, aadi-core and speech models; costs API tokens (run with: uv run pytest -m live)",
+]
 
 [dependency-groups]
 dev = [

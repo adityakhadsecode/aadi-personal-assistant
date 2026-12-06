@@ -12,7 +12,7 @@ back to text before calling ``add_assistant``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ..llm.base import ChatMessage
 
@@ -24,6 +24,8 @@ class Turn:
     user: str
     assistant: str | None = None
     interrupted: bool = False
+    # Completed tool rounds of this turn: assistant tool calls + their results.
+    steps: list[ChatMessage] = field(default_factory=list)
 
 
 class Conversation:
@@ -44,6 +46,12 @@ class Conversation:
             raise ValueError("user text is empty")
         self._turns.append(Turn(user=text))
 
+    def add_steps(self, steps: list[ChatMessage]) -> None:
+        """Record one finished tool round (the calls and all their results)."""
+        if not self._turns or self._turns[-1].assistant is not None:
+            raise RuntimeError("add_steps needs a pending user turn")
+        self._turns[-1].steps.extend(steps)
+
     def add_assistant(self, text: str, *, interrupted: bool = False) -> None:
         """Commit the assistant reply for the latest user turn.
 
@@ -60,11 +68,13 @@ class Conversation:
         else:
             turn.assistant = heard or None
 
-    def messages(self) -> list[ChatMessage]:
+    def messages(self, *, extra_system: str = "") -> list[ChatMessage]:
         """System prompt plus the most recent ``max_turns`` turns."""
-        out = [ChatMessage("system", self.system_prompt)]
+        system = f"{self.system_prompt}\n{extra_system}" if extra_system else self.system_prompt
+        out = [ChatMessage("system", system)]
         for turn in self._turns[-self.max_turns :]:
             out.append(ChatMessage("user", turn.user))
+            out.extend(turn.steps)
             if turn.assistant:
                 out.append(ChatMessage("assistant", turn.assistant))
         return out

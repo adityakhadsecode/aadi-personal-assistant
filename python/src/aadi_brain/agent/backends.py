@@ -1,8 +1,10 @@
 """Agent backends: what answers a user turn.
 
-* ``DirectBackend``: plain LLM chat through a connector. No tools.
-* ``HermesBackend``: Aadi's own Hermes Agent in a worker process (tools, memory,
-  skills). See ``hermes_worker.py`` for the wire protocol.
+* ``DirectBackend``: LLM chat through a connector, with Aadi's Windows tools
+  (``aadi_brain.tools``) called in-process.
+* ``HermesBackend``: Aadi's own Hermes Agent in a worker process (terminal,
+  memory, skills; plus Aadi's tools when the "aadi" toolset is on). See
+  ``hermes_worker.py`` for the wire protocol.
 
 Both share the barge-in contract used by the CLI now and the voice loop later:
 
@@ -27,14 +29,29 @@ from typing import Any, Literal
 
 from ..config import AnthropicProvider, ConfigError, Settings
 from ..core.context import Conversation
-from ..llm import LLMConnector, make_connector
+from ..llm import ChatMessage, LLMConnector, RateLimitedError, ToolCall, make_connector
 from ..log import get_logger
-from ..prompts import agent_rules, build_system_prompt, soul_text
+from ..prompts import agent_rules, build_system_prompt, now_line, soul_text
+from ..tools import Toolbox, ToolError
 from .hermes_install import HermesInstall, find_hermes
 
 log = get_logger("agent")
 
 WORKER_SCRIPT = Path(__file__).with_name("hermes_worker.py")
+
+# Tool rounds per turn before the model must answer in words.
+MAX_TOOL_ROUNDS = 5
+# A rate limit that clears within this long is waited out (with a spoken
+# "one moment"); a longer one fails the turn and Aadi says when to try again.
+RATE_LIMIT_WAIT_S = 12.0
+RATE_LIMIT_RETRIES = 2
+RATE_LIMIT_NOTICE = "One moment, I'm being rate limited."
+# Hermes waits out rate limits (and other retries) silently. If it has said
+# nothing for this long, Aadi says so instead of sitting in silence. Its
+# slowest normal start (the first turn after launch) is about 4 s.
+HERMES_QUIET_NOTICE_S = 6.0
+HERMES_QUIET_NOTICE = "One moment."
+DENIED = "The user said no, so this was not done. Do not try it again in another way."
 
 
 class AgentError(Exception):
@@ -45,12 +62,16 @@ class AgentError(Exception):
 class AgentEvent:
     """One thing that happened during a turn.
 
-    ``approval``: the agent wants to run a dangerous command (``name`` is the
-    command, ``detail`` why it was flagged). The turn waits until the consumer
-    calls ``answer_approval(event.request, allow)``; closing the turn denies it.
+    ``approval``: the agent wants to do something risky (``name`` is the
+    command or action, ``detail`` why it was flagged, ``text`` an optional
+    ready-made yes/no question). The turn waits until the consumer calls
+    ``answer_approval(event.request, allow)``; closing the turn denies it.
+
+    ``notice``: something to tell the user that is not part of the reply
+    ("One moment, I'm being rate limited.").
     """
 
-    kind: Literal["text", "tool_start", "tool_done", "approval"]
+    kind: Literal["text", "tool_start", "tool_done", "approval", "notice"]
     text: str = ""
     name: str = ""
     detail: str = ""
@@ -85,18 +106,83 @@ class AgentBackend(ABC):
 
 
 class DirectBackend(AgentBackend):
-    def __init__(self, settings: Settings, connector: LLMConnector) -> None:
+    def __init__(self, settings: Settings, connector: LLMConnector, *, tools: Toolbox | None = None) -> None:
         self.connector = connector
-        self.label = connector.label
+        self.tools = tools if tools is not None else Toolbox(())
+        self.label = connector.label + (f" + {len(self.tools)} tools" if self.tools else "")
         self.conversation = Conversation(
-            build_system_prompt(settings), max_turns=settings.assistant.max_history_turns
+            build_system_prompt(settings, tools=bool(self.tools)), max_turns=settings.assistant.max_history_turns
         )
+        self._approvals: dict[str, asyncio.Future] = {}
+        self._approval_ids = itertools.count(1)
+
+    async def start(self) -> None:
+        if "apps" in self.tools.tools:
+            from ..tools.desktop import warm_up
+
+            # Listing Start menu apps takes about a second; do it before the first "open ...".
+            asyncio.get_running_loop().run_in_executor(None, warm_up)
 
     async def turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
         self.conversation.add_user(user_text)
-        async with aclosing(self.connector.stream(self.conversation.messages())) as deltas:
-            async for delta in deltas:
-                yield AgentEvent("text", text=delta)
+        specs = self.tools.specs()
+        noticed = False
+        for round_no in range(MAX_TOOL_ROUNDS + 1):
+            # The last round offers no tools, so the model has to answer.
+            offer = specs if round_no < MAX_TOOL_ROUNDS else []
+            messages = self.conversation.messages(extra_system=now_line())
+            text: list[str] = []
+            calls: list[ToolCall] = []
+            for attempt in range(RATE_LIMIT_RETRIES + 1):
+                try:
+                    async with aclosing(self.connector.stream(messages, offer)) as items:
+                        async for item in items:
+                            if isinstance(item, ToolCall):
+                                calls.append(item)
+                            else:
+                                text.append(item)
+                                yield AgentEvent("text", text=item)
+                    break
+                except RateLimitedError as exc:
+                    wait = exc.retry_after_s
+                    if text or calls or attempt == RATE_LIMIT_RETRIES or wait is None or wait > RATE_LIMIT_WAIT_S:
+                        raise
+                    log.info("rate limited; retrying in %.1f s", wait)
+                    if not noticed:
+                        noticed = True
+                        yield AgentEvent("notice", text=RATE_LIMIT_NOTICE)
+                    await asyncio.sleep(wait + 0.25)
+            if not calls:
+                return
+            results: list[ChatMessage] = []
+            for call in calls:
+                yield AgentEvent("tool_start", name=call.name, detail=call.arguments)
+                try:
+                    tool, args = self.tools.prepare(call.name, call.arguments)
+                except ToolError as exc:
+                    result = f"Error: {exc}"
+                else:
+                    question = self.tools.question(tool, args)
+                    allow = True
+                    if question:
+                        req = f"tool{next(self._approval_ids)}"
+                        self._approvals[req] = asyncio.get_running_loop().create_future()
+                        try:
+                            yield AgentEvent("approval", name=call.name, detail=question, request=req, text=question)
+                            fut = self._approvals[req]
+                            allow = fut.done() and fut.result()
+                        finally:
+                            self._approvals.pop(req, None)
+                    result = await self.tools.run(tool, args) if allow else DENIED
+                yield AgentEvent("tool_done", name=call.name, detail=result)
+                results.append(ChatMessage("tool", result, tool_call_id=call.id, name=call.name))
+            # A tool round enters history only once every call has its result.
+            self.conversation.add_steps([ChatMessage("assistant", "".join(text), tool_calls=tuple(calls)), *results])
+
+    async def answer_approval(self, request: str, allow: bool) -> None:
+        fut = self._approvals.get(request)
+        if fut is not None and not fut.done():
+            fut.set_result(bool(allow))
 
     async def commit(self, heard: str, *, interrupted: bool) -> None:
         self.conversation.add_assistant(heard, interrupted=interrupted)
@@ -125,6 +211,7 @@ def hermes_worker_config(settings: Settings) -> dict[str, Any]:
     # Groq's gpt-oss models reject (they take low/medium/high). Send the
     # configured level verbatim, the same field the direct connector sends.
     overrides = {"reasoning_effort": effort} if effort else {}
+    aadi_tools = Toolbox(settings.tools.enabled).schemas() if "aadi" in settings.agent.toolsets else []
     return {
         "provider": provider,
         "base_url": base_url,
@@ -136,6 +223,7 @@ def hermes_worker_config(settings: Settings) -> dict[str, Any]:
         "toolsets": list(settings.agent.toolsets),
         "max_iterations": settings.agent.max_iterations,
         "system_prompt": agent_rules(settings),
+        "aadi_tools": aadi_tools,
     }
 
 
@@ -172,6 +260,9 @@ class HermesBackend(AgentBackend):
         self._worker_cmd = worker_cmd  # tests substitute a fake worker
         self.config = hermes_worker_config(settings)
         self.label = f"hermes/{self.config['model']}"
+        self.tools = Toolbox(settings.tools.enabled) if "aadi" in settings.agent.toolsets else Toolbox(())
+        self._tool_approvals: dict[str, asyncio.Future] = {}
+        self._tool_approval_ids = itertools.count(1)
         self.info: dict[str, Any] = {}
         self._proc: asyncio.subprocess.Process | None = None
         self._reader: asyncio.Task | None = None
@@ -180,6 +271,7 @@ class HermesBackend(AgentBackend):
         self._ids = itertools.count(1)
         self._last_id: str | None = None
         self._stderr_file = None
+        self.quiet_notice_s = HERMES_QUIET_NOTICE_S
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -303,10 +395,20 @@ class HermesBackend(AgentBackend):
         self._last_id = turn.id
         finished = False
         streamed = False
+        noticed = False
         try:
             await self._send({"op": "run", "id": turn.id, "text": user_text})
             while True:
-                msg = await turn.events.get()
+                if streamed or noticed:
+                    msg = await turn.events.get()
+                else:
+                    try:
+                        msg = await asyncio.wait_for(turn.events.get(), self.quiet_notice_s)
+                    except TimeoutError:
+                        noticed = True
+                        log.info("hermes turn %s: nothing for %.0f s, saying one moment", turn.id, self.quiet_notice_s)
+                        yield AgentEvent("notice", text=HERMES_QUIET_NOTICE)
+                        continue
                 ev = msg.get("ev")
                 if ev == "delta":
                     streamed = True
@@ -322,6 +424,27 @@ class HermesBackend(AgentBackend):
                         detail=str(msg.get("description") or ""),
                         request=str(msg.get("req") or ""),
                     )
+                elif ev == "call":
+                    # One of Aadi's own tools, run here (it may need a spoken yes first).
+                    name, req = str(msg.get("tool") or ""), str(msg.get("req") or "")
+                    try:
+                        tool, args = self.tools.prepare(name, msg.get("args"))
+                    except ToolError as exc:
+                        result = f"Error: {exc}"
+                    else:
+                        question = self.tools.question(tool, args)
+                        allow = True
+                        if question:
+                            areq = f"tool{next(self._tool_approval_ids)}"
+                            self._tool_approvals[areq] = asyncio.get_running_loop().create_future()
+                            try:
+                                yield AgentEvent("approval", name=name, detail=question, request=areq, text=question)
+                                fut = self._tool_approvals[areq]
+                                allow = fut.done() and fut.result()
+                            finally:
+                                self._tool_approvals.pop(areq, None)
+                        result = await self.tools.run(tool, args) if allow else DENIED
+                    await self._send({"op": "result", "req": req, "result": result})
                 elif ev == "final":
                     finished = True
                     if msg.get("usage"):
@@ -350,6 +473,11 @@ class HermesBackend(AgentBackend):
 
     async def answer_approval(self, request: str, allow: bool) -> None:
         log.info("approval %s: %s", request, "allowed" if allow else "denied")
+        fut = self._tool_approvals.get(request)
+        if fut is not None:
+            if not fut.done():
+                fut.set_result(bool(allow))
+            return
         await self._send({"op": "approval", "req": request, "allow": bool(allow)})
 
     async def commit(self, heard: str, *, interrupted: bool) -> None:
@@ -365,4 +493,4 @@ def make_backend(settings: Settings) -> AgentBackend:
     """The backend [agent].backend asks for (not started yet)."""
     if settings.agent.backend == "hermes":
         return HermesBackend(settings)
-    return DirectBackend(settings, make_connector(settings))
+    return DirectBackend(settings, make_connector(settings), tools=Toolbox(settings.tools.enabled))

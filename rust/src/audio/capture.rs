@@ -5,9 +5,10 @@
 //!   the engine thread (VAD + streaming to the brain). The source is the real
 //!   microphone, or a scripted WAV timeline for tests (`serve --mic-script`).
 
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -109,8 +110,9 @@ impl MicInput {
 
     /// A fake microphone that plays WAV files at set times (seconds after
     /// `start_script()`), with faint noise in between. Spec: "1.5:a.wav,9:b.wav".
+    /// An empty spec is a silent fake mic that only plays what `inject` adds.
     pub fn script(spec: &str, ring_secs: f32) -> Result<Self> {
-        let timeline = build_timeline(spec)?;
+        let timeline = if spec.trim().is_empty() { Vec::new() } else { build_timeline(spec)? };
         let (producer, consumer) = HeapRb::<f32>::new((SCRIPT_RATE as f32 * ring_secs) as usize).split();
         let player = ScriptPlayer::spawn(timeline, producer);
         Ok(Self { consumer, sample_rate: SCRIPT_RATE, name: format!("script {spec}"), source: Source::Script(player) })
@@ -121,6 +123,23 @@ impl MicInput {
         if let Source::Script(player) = &self.source {
             player.start.store(true, Ordering::Release);
         }
+    }
+
+    pub fn is_scripted(&self) -> bool {
+        matches!(self.source, Source::Script(_))
+    }
+
+    /// Scripted input only: play a WAV into the fake mic from now on (mixed
+    /// over the timeline). Returns its length in seconds.
+    pub fn inject_wav(&self, path: &Path) -> Result<f32> {
+        let Source::Script(player) = &self.source else {
+            bail!("only a scripted mic (--mic-script / --mic-feed) can play test audio");
+        };
+        let (pcm, rate) = read_wav_mono(path)?;
+        let pcm = Resampler::convert(rate, SCRIPT_RATE, &pcm);
+        let secs = pcm.len() as f32 / SCRIPT_RATE as f32;
+        player.inject.lock().expect("inject lock").extend(pcm);
+        Ok(secs)
     }
 }
 
@@ -150,6 +169,8 @@ const SCRIPT_RATE: u32 = 16_000;
 struct ScriptPlayer {
     start: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    /// Audio added while running (the brain's `test_say`), played after what is already queued.
+    inject: Arc<Mutex<VecDeque<f32>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -157,7 +178,8 @@ impl ScriptPlayer {
     fn spawn(timeline: Vec<f32>, mut producer: HeapProd<f32>) -> Self {
         let start = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
-        let (start2, stop2) = (start.clone(), stop.clone());
+        let inject = Arc::new(Mutex::new(VecDeque::<f32>::new()));
+        let (start2, stop2, inject2) = (start.clone(), stop.clone(), inject.clone());
         let thread = std::thread::Builder::new()
             .name("mic-script".into())
             .spawn(move || {
@@ -174,19 +196,22 @@ impl ScriptPlayer {
                         Some(t0) => (t0.elapsed().as_secs_f64() * SCRIPT_RATE as f64) as usize,
                         None => sent + SCRIPT_RATE as usize / 100,
                     };
+                    let mut injected = inject2.lock().expect("inject lock");
                     while sent < due {
                         let idx = if t0.is_some() { sent } else { usize::MAX };
-                        let v = timeline.get(idx).copied().unwrap_or(0.0) + noise.next() * 3e-4;
+                        let extra = if t0.is_some() { injected.pop_front().unwrap_or(0.0) } else { 0.0 };
+                        let v = timeline.get(idx).copied().unwrap_or(0.0) + extra + noise.next() * 3e-4;
                         let _ = producer.try_push(v);
                         sent += 1;
                     }
+                    drop(injected);
                     if t0.is_none() {
                         sent = 0;
                     }
                 }
             })
             .expect("spawn mic-script thread");
-        Self { start, stop, thread: Some(thread) }
+        Self { start, stop, inject, thread: Some(thread) }
     }
 }
 
@@ -260,12 +285,37 @@ pub fn to_dbfs(rms: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::to_dbfs;
+    use super::*;
+    use ringbuf::traits::Consumer;
 
     #[test]
     fn dbfs_conversion() {
         assert_eq!(to_dbfs(1.0), 0.0);
         assert!((to_dbfs(0.1) + 20.0).abs() < 1e-4);
         assert_eq!(to_dbfs(0.0), -90.0);
+    }
+
+    #[test]
+    fn a_fed_mic_plays_injected_audio_after_start() {
+        let path = std::env::temp_dir().join(format!("aadi-feed-test-{}.wav", std::process::id()));
+        let spec = hound::WavSpec { channels: 1, sample_rate: 8000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(&path, spec).unwrap();
+        for _ in 0..800 {
+            w.write_sample(16000i16).unwrap(); // 0.1 s at about half scale
+        }
+        w.finalize().unwrap();
+
+        let mut mic = MicInput::script("", 2.0).unwrap();
+        assert!(mic.is_scripted());
+        let secs = mic.inject_wav(&path).unwrap();
+        assert!((secs - 0.1).abs() < 0.01, "{secs}");
+        mic.start_script();
+        std::thread::sleep(Duration::from_millis(400));
+        let mut buf = vec![0f32; 16000];
+        let n = mic.consumer.pop_slice(&mut buf);
+        let loud = buf[..n].iter().filter(|v| v.abs() > 0.3).count();
+        // ~1,600 samples at 16 kHz (resampler edges aside); the rest is the noise floor.
+        assert!((1400..=1700).contains(&loud), "{loud} loud samples of {n}");
+        let _ = std::fs::remove_file(&path);
     }
 }

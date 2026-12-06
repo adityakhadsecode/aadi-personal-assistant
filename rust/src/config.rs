@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const CONFIG_FILENAME: &str = "config.toml";
 
@@ -13,6 +13,8 @@ pub const CONFIG_FILENAME: &str = "config.toml";
 pub struct Config {
     pub audio: AudioConfig,
     pub vad: VadConfig,
+    pub activation: ActivationConfig,
+    pub ui: UiConfig,
     pub ipc: IpcConfig,
     pub logging: LoggingConfig,
 }
@@ -25,6 +27,8 @@ pub struct AudioConfig {
     pub output_device: String,
     pub mic_sample_rate: u32,
     pub tts_sample_rate: u32,
+    /// Subtract speaker playback from the microphone stream (WebRTC AEC3).
+    pub aec: bool,
 }
 
 impl Default for AudioConfig {
@@ -34,6 +38,7 @@ impl Default for AudioConfig {
             output_device: String::new(),
             mic_sample_rate: 16_000,
             tts_sample_rate: 24_000,
+            aec: true,
         }
     }
 }
@@ -65,6 +70,110 @@ impl Default for VadConfig {
             end_of_turn_silence_ms: 600,
             preroll_ms: 300,
             max_utterance_s: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// The mic opens only while the talk key is used.
+    #[default]
+    PushToTalk,
+    /// Always listening (the mute key pauses it).
+    AlwaysOn,
+    /// Always listening, but the brain only answers utterances that name Aadi.
+    WakeWord,
+}
+
+impl Mode {
+    pub fn hands_free(self) -> bool {
+        self != Mode::PushToTalk
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::PushToTalk => "push to talk",
+            Mode::AlwaysOn => "always on",
+            Mode::WakeWord => "wake word",
+        }
+    }
+}
+
+impl std::str::FromStr for Mode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "push_to_talk" | "ptt" => Ok(Mode::PushToTalk),
+            "always_on" => Ok(Mode::AlwaysOn),
+            "wake_word" => Ok(Mode::WakeWord),
+            other => Err(format!("unknown mode {other:?} (push_to_talk, always_on, wake_word)")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ActivationConfig {
+    pub mode: Mode,
+    /// Tap = listen for one request, hold = talk until released. Also stops Aadi mid-reply.
+    pub hotkey: String,
+    /// Pauses and resumes hands-free listening. Empty = no key.
+    pub mute_hotkey: String,
+    /// Read by the brain only.
+    pub wake_word: String,
+    /// After a tap: how long to wait for speech before closing the mic again.
+    pub listen_timeout_s: f32,
+    /// Short tones when the mic opens and closes.
+    pub sounds: bool,
+}
+
+impl Default for ActivationConfig {
+    fn default() -> Self {
+        Self {
+            mode: Mode::PushToTalk,
+            hotkey: "ctrl+alt+a".into(),
+            mute_hotkey: "ctrl+alt+m".into(),
+            wake_word: "hey aadi".into(),
+            listen_timeout_s: 8.0,
+            sounds: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiConfig {
+    /// Tray icon with the current state and a menu.
+    pub tray: bool,
+    /// The glass notch at the top of the screen (state, captions, controls).
+    pub notch: bool,
+    /// How the notch's glass looks.
+    pub glass: Glass,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self { tray: true, notch: true, glass: Glass::Refract }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Glass {
+    /// Refracts what is behind it. The notch captures the screen under itself
+    /// and is left out of screenshots and screen sharing.
+    Refract,
+    /// Smoked glass with no screen capture (shows up in screenshots).
+    Frosted,
+}
+
+impl Glass {
+    pub fn label(self) -> &'static str {
+        match self {
+            Glass::Refract => "refract",
+            Glass::Frosted => "frosted",
         }
     }
 }
@@ -144,6 +253,16 @@ mod tests {
         assert_eq!(config.audio.mic_sample_rate, 16_000);
         assert_eq!(config.audio.tts_sample_rate, 24_000);
         assert_eq!(config.ipc.port, 8765);
+        assert!(!config.activation.hotkey.is_empty());
+    }
+
+    #[test]
+    fn modes_parse_from_toml_and_flags() {
+        let c: Config = toml::from_str("[activation]\nmode = \"wake_word\"\n").unwrap();
+        assert_eq!(c.activation.mode, Mode::WakeWord);
+        assert_eq!("always-on".parse::<Mode>(), Ok(Mode::AlwaysOn));
+        assert!("sometimes".parse::<Mode>().is_err());
+        assert!(toml::from_str::<Config>("[activation]\nmode = \"sometimes\"\n").is_err());
     }
 
     #[test]

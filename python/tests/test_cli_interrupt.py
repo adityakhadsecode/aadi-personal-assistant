@@ -20,7 +20,7 @@ class SlowConnector(LLMConnector):
         self.stalled = threading.Event()
         self.closed_early = False
 
-    async def stream(self, messages):
+    async def stream(self, messages, tools=()):
         self.calls.append(list(messages))
         if len(self.calls) == 1:
             try:

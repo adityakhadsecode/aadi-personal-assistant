@@ -154,3 +154,40 @@ def test_barge_in_during_approval_denies_it(tmp_path):
     cut, follow_up = asyncio.run(main())
     assert [e.kind for e in cut] == ["approval"]
     assert [e.text for e in follow_up] == ["Hel", "lo"]
+
+
+def test_a_quiet_hermes_turn_says_one_moment_once(tmp_path):
+    async def main():
+        b = backend(tmp_path)
+        b.quiet_notice_s = 0.2
+        await b.start()
+        sleepy = await collect(b, "sleepy")
+        slow = await collect(b, "slow", stop_after=2)  # streams at once: no notice
+        await b.aclose()
+        return sleepy, slow
+
+    sleepy, slow = asyncio.run(main())
+    assert [(e.kind, e.text) for e in sleepy] == [("notice", "One moment."), ("text", "Awake.")]
+    assert [e.kind for e in slow] == ["text", "text"]
+
+
+def test_hermes_worker_reports_per_turn_usage_not_running_totals():
+    # The worker rewires stdin/stdout when imported, so compile just the helper.
+    import ast
+
+    from aadi_brain.agent import backends
+
+    tree = ast.parse(backends.WORKER_SCRIPT.read_text(encoding="utf-8"))
+    wanted = [n for n in tree.body if getattr(n, "name", None) == "turn_usage"
+              or any(getattr(t, "id", None) == "SESSION_TOTAL_KEYS" for t in getattr(n, "targets", []))]  # fmt: skip
+    space: dict = {}
+    exec(compile(ast.Module(body=wanted, type_ignores=[]), "hermes_worker.py", "exec"), space)
+    turn_usage = space["turn_usage"]
+
+    totals: dict[str, int] = {}
+    first = turn_usage({"api_calls": 1, "prompt_tokens": 2827, "completion_tokens": 40, "total_tokens": 2867, "model": "m"}, totals)
+    second = turn_usage({"api_calls": 1, "prompt_tokens": 5655, "completion_tokens": 70, "total_tokens": 5725}, totals)
+    assert first == {"api_calls": 1, "model": "m", "prompt_tokens": 2827, "completion_tokens": 40, "total_tokens": 2867}
+    assert second == {"api_calls": 1, "prompt_tokens": 2828, "completion_tokens": 30, "total_tokens": 2858}
+    # A counter that went backwards (a new agent) is taken as it is.
+    assert turn_usage({"prompt_tokens": 100}, totals) == {"prompt_tokens": 100}

@@ -24,6 +24,17 @@ PROVIDERS = {
     "directml": ("DmlExecutionProvider", "onnxruntime-directml"),
 }
 
+# Supported onnx-asr models that auto-download from Hugging Face on first use.
+STT_MODELS: list[dict[str, str]] = [
+    {"id": "nemo-parakeet-tdt-0.6b-v3", "label": "Parakeet TDT 0.6B v3", "detail": "Multilingual, fast & accurate (recommended)"},
+    {"id": "nemo-parakeet-tdt-0.6b-v2", "label": "Parakeet TDT 0.6B v2", "detail": "English, fast & accurate"},
+    {"id": "nemo-parakeet-ctc-0.6b", "label": "Parakeet CTC 0.6B", "detail": "English, fastest"},
+    {"id": "nemo-parakeet-rnnt-0.6b", "label": "Parakeet RNNT 0.6B", "detail": "English"},
+    {"id": "nemo-canary-1b-v2", "label": "Canary 1B v2", "detail": "Multilingual, high accuracy"},
+    {"id": "whisper-base", "label": "Whisper Base", "detail": "Compact, multilingual"},
+    {"id": "gigaam-multilingual-ctc", "label": "GigaAM Multilingual CTC", "detail": "Multilingual"},
+]
+
 # onnx-asr resamples these rates itself.
 SAMPLE_RATES = (8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000)
 MIN_SECONDS = 0.1
@@ -56,8 +67,18 @@ class ParakeetSTT:
             self._asr = onnx_asr.load_model(
                 settings.model, quantization=quantization, sess_options=options, providers=providers
             )
-        except Exception as exc:
-            raise SpeechError(f"could not load {settings.model}: {exc}") from exc
+        except Exception as first_exc:
+            # Some Hugging Face models don't ship an int8 ONNX variant: fall back to default weights.
+            if quantization is not None:
+                log.info("retrying %s without %s quantization (%s)", settings.model, quantization, first_exc)
+                try:
+                    self._asr = onnx_asr.load_model(
+                        settings.model, quantization=None, sess_options=options, providers=providers
+                    )
+                except Exception as exc:
+                    raise SpeechError(f"could not load {settings.model}: {exc}") from exc
+            else:
+                raise SpeechError(f"could not load {settings.model}: {first_exc}") from first_exc
         self.model = settings.model
         log.info("parakeet loaded: %s %s on %s, %d threads", settings.model, settings.quantization, provider, settings.threads)
 

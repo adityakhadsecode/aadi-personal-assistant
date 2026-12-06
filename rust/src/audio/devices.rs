@@ -38,3 +38,11 @@ pub fn print_devices() -> Result<()> {
     println!("  part of a name above to pick a different one.");
     Ok(())
 }
+
+/// Names of the microphones and speakers, for the settings window.
+pub fn device_names() -> (Vec<String>, Vec<String>) {
+    let host = cpal::default_host();
+    let inputs = host.input_devices().map(|d| d.map(|d| device_name(&d)).collect()).unwrap_or_default();
+    let outputs = host.output_devices().map(|d| d.map(|d| device_name(&d)).collect()).unwrap_or_default();
+    (inputs, outputs)
+}

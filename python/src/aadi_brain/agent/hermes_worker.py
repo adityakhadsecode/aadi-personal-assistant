@@ -9,6 +9,8 @@ aadi-brain -> worker (stdin)
     {"op": "run", "id": "t1", "text": "open notepad"}
     {"op": "interrupt", "id": "t1"}                 barge-in: stop the turn now
     {"op": "heard", "id": "t1", "text": "Sure, I"}  after an interrupt: what the user heard
+    {"op": "approval", "req": "a1", "allow": true}  answer to "approve"
+    {"op": "result", "req": "c1", "result": "..."}  answer to "call"
     {"op": "reset"}                                 forget the conversation
     {"op": "shutdown"}
 
@@ -16,8 +18,14 @@ worker -> aadi-brain (stdout)
     {"ev": "ready", "hermes_version": ..., "model": ..., "tools": [...]}
     {"ev": "delta", "id": "t1", "text": "Sure"}
     {"ev": "tool", "id": "t1", "phase": "start" | "done", "name": "terminal", "args": {...}}
+    {"ev": "approve", "id": "t1", "req": "a1", "command": ..., "description": ...}
+    {"ev": "call", "id": "t1", "req": "c1", "tool": "volume", "args": {...}}   run one of Aadi's tools
     {"ev": "final", "id": "t1", "text": "...", "interrupted": false, "usage": {...}}
     {"ev": "error", "id": "t1", "message": "..."}
+
+Aadi's own Windows tools (the "aadi" toolset) run in aadi-brain, not here: the
+worker registers a stand-in for each (schemas arrive in the config) that sends
+"call" and waits for the "result".
 
 Settings arrive in the AADI_WORKER_CONFIG environment variable (JSON). The API
 key is read from the environment variable it names, never from argv or stdin.
@@ -69,6 +77,8 @@ except ModuleNotFoundError as exc:
 
 INTERRUPT_MARK = "—"
 APPROVAL_TIMEOUT_S = 120
+# An Aadi tool may wait for a spoken yes/no before it runs.
+AADI_TOOL_TIMEOUT_S = 180
 _send_lock = threading.Lock()
 
 
@@ -85,22 +95,92 @@ def _short(value, limit: int = 300):
     return text if len(text) <= limit else text[:limit] + "..."
 
 
+# Hermes reports these as running totals for the agent's whole life (they keep
+# growing across reset()), so the worker sends the change since the last turn.
+SESSION_TOTAL_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
+
+
+def turn_usage(result: dict, previous_totals: dict[str, int]) -> dict:
+    """This turn's usage from a ``run_conversation`` result. Updates
+    ``previous_totals`` in place with the new running totals."""
+    usage = {k: result[k] for k in ("api_calls", "model") if result.get(k) is not None}
+    for key in SESSION_TOTAL_KEYS:
+        total = result.get(key)
+        if isinstance(total, int):
+            before = previous_totals.get(key, 0)
+            usage[key] = total - before if total >= before else total
+            previous_totals[key] = total
+    return usage
+
+
 class Worker:
     def __init__(self, config: dict) -> None:
         self.config = config
         self.history: list[dict] = []
+        self._usage_totals: dict[str, int] = {}
         self.current_id: str | None = None
         self.turn_thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._approvals: dict[str, dict] = {}
         self._approval_ids = 0
+        self._calls: dict[str, dict] = {}
+        self._call_ids = 0
+        self.aadi_tools: list[str] = []
         self.agent = self._build_agent()
+
+    def _register_aadi_tools(self, schemas: list) -> None:
+        """Stand-ins for Aadi's tools in Hermes's registry (toolset "aadi")."""
+        import tools.schemas  # noqa: F401  (registers Hermes's own tools first)
+        from tools.registry import registry
+
+        for spec in schemas:
+            name = spec.get("name")
+            if not name:
+                continue
+            # Hermes owns some names even when their toolset is off (web_search is
+            # in its "web" toolset); Aadi's version then goes in as aadi_<name>.
+            exposed = name if registry.get_entry(name) is None else f"aadi_{name}"
+            if registry.get_entry(exposed) is not None:
+                print(f"aadi tool {name!r} skipped: Hermes already has {exposed!r}", file=sys.stderr)
+                continue
+            schema = {"name": exposed, "description": spec.get("description", ""), "parameters": spec.get("parameters") or {}}
+            registry.register(
+                name=exposed,
+                toolset="aadi",
+                schema=schema,
+                handler=lambda args, _name=name, **_kw: self._call_aadi(_name, args),
+                execution_timeout=AADI_TOOL_TIMEOUT_S,
+            )
+            self.aadi_tools.append(exposed)
+
+    def _call_aadi(self, name: str, args) -> str:
+        with self._lock:
+            self._call_ids += 1
+            req = f"c{self._call_ids}"
+            slot = {"done": threading.Event(), "result": None}
+            self._calls[req] = slot
+        send("call", id=self.current_id, req=req, tool=name, args=args if isinstance(args, dict) else {})
+        answered = slot["done"].wait(AADI_TOOL_TIMEOUT_S)
+        with self._lock:
+            self._calls.pop(req, None)
+        if not answered:
+            return "Error: Aadi did not answer in time."
+        return str(slot["result"] or "Error: interrupted by the user.")
+
+    def tool_result(self, req: str, result: str) -> None:
+        with self._lock:
+            slot = self._calls.get(req)
+        if slot:
+            slot["result"] = result
+            slot["done"].set()
 
     def _build_agent(self):
         from hermes_constants import parse_reasoning_effort
         from run_agent import AIAgent
 
         cfg = self.config
+        if cfg.get("aadi_tools") and "aadi" in (cfg.get("toolsets") or []):
+            self._register_aadi_tools(list(cfg["aadi_tools"]))
         api_key = os.environ.get(cfg.get("api_key_env") or "", "") or None
         effort = cfg.get("reasoning_effort")
         return AIAgent(
@@ -160,8 +240,12 @@ class Worker:
     def _deny_pending(self) -> None:
         with self._lock:
             slots = list(self._approvals.values())
+            calls = list(self._calls.values())
         for slot in slots:
             slot["allow"] = False
+            slot["done"].set()
+        for slot in calls:
+            slot["result"] = "Error: interrupted by the user."
             slot["done"].set()
 
     # -- ops -----------------------------------------------------------------
@@ -189,11 +273,7 @@ class Worker:
             messages = result.get("messages")
             if isinstance(messages, list):
                 self.history = [m for m in messages if isinstance(m, dict) and m.get("role") != "system"]
-            usage = {
-                k: result.get(k)
-                for k in ("api_calls", "prompt_tokens", "completion_tokens", "total_tokens", "model")
-                if result.get(k) is not None
-            }
+            usage = turn_usage(result, self._usage_totals)
             if result.get("failed") and not result.get("interrupted"):
                 send("error", id=turn_id, message=str(result.get("error") or "Hermes turn failed"))
                 return
@@ -262,7 +342,14 @@ def main() -> int:
     except Exception:
         hermes_version = None
     tools = sorted(getattr(worker.agent, "valid_tool_names", None) or [])
-    send("ready", hermes_version=str(hermes_version), model=config.get("model"), tools=tools, terminal_warm_ms=warm_ms)
+    send(
+        "ready",
+        hermes_version=str(hermes_version),
+        model=config.get("model"),
+        tools=tools,
+        aadi_tools=worker.aadi_tools,
+        terminal_warm_ms=warm_ms,
+    )
 
     for raw in _INBOX:
         raw = raw.strip()
@@ -280,6 +367,8 @@ def main() -> int:
             worker.interrupt(str(msg.get("id")))
         elif op == "approval":
             worker.answer(str(msg.get("req")), msg.get("allow") is True)
+        elif op == "result":
+            worker.tool_result(str(msg.get("req")), str(msg.get("result") or ""))
         elif op == "heard":
             if worker.turn_thread:
                 worker.turn_thread.join(timeout=10)

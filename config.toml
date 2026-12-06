@@ -40,8 +40,8 @@ api_key_env = "CUSTOM_LLM_API_KEY"
 temperature = 0.6
 
 [agent]
-# "direct" = plain LLM chat, no tools
-# "hermes" = turns go through Aadi's own Hermes Agent (tools, memory, skills)
+# "direct" = fast LLM chat with Aadi's Windows tools ([tools] below)
+# "hermes" = turns go through Aadi's own Hermes Agent (terminal, memory, skills)
 backend = "direct"
 # Aadi's Hermes install, memory and skills. Empty = %LOCALAPPDATA%\aadi\hermes
 hermes_home = ""
@@ -50,6 +50,7 @@ hermes_home = ""
 #   terminal + memory           ~3.2K tokens per request (fits a 2-request turn)
 #   + "skills"                  ~+1.5-2.5K (Aadi's skills; a tool turn then waits on rate limits)
 #   + "file"                    ~+1.3K (terminal can already read and write files)
+#   + "aadi"                    ~+1K (Aadi's Windows tools from [tools])
 toolsets = ["terminal", "memory"]
 max_iterations = 12
 startup_timeout_s = 180
@@ -64,16 +65,17 @@ provider = "cpu"           # "cpu" (measured best) | "directml" (~6x slower) | "
 [speech.tts]
 # gradium/phonon-31m-en through ptts
 model = "hf://gradium/phonon-31m-en"
-voice = "Easton"
+voice = "Sir Bramwell"
 quant = "q8"               # "q8" | "q4k"
 threads = 4                # measured best of 2 / 4 / 8
-speed = 0.0                # -1..1, negative = faster: -0.5 ~ 22% shorter, +0.5 ~ 22% longer
+speed = -0.2                # -1..1, negative = faster: -0.5 ~ 22% shorter, +0.5 ~ 22% longer
 
 [audio]
 input_device = ""          # empty = Windows default microphone
 output_device = ""         # empty = Windows default speakers
 mic_sample_rate = 16000
 tts_sample_rate = 24000
+aec = true                 # WebRTC AEC3: subtracts speaker playback from the mic for open speakers
 
 [vad]
 # Silero VAD v6.2.3 runs in aadi-core. Empty = %LOCALAPPDATA%\aadi\models (downloaded on the first `voice` run)
@@ -87,9 +89,34 @@ preroll_ms = 300               # audio kept from just before speech starts
 max_utterance_s = 30
 
 [activation]
-mode = "push_to_talk"      # "push_to_talk" | "always_on" | "wake_word"
-hotkey = "ctrl+alt+space"
+# "push_to_talk" = the mic opens only with the talk key (works on open speakers, no echo problem)
+# "always_on"    = always listening; the mute key pauses it
+# "wake_word"    = always listening, but only answers when you say the wake word
+#                  ("Hey Aadi, ..." or "..., Aadi"); other voices never cut Aadi off
+# The tray menu can switch modes until the next start.
+mode = "push_to_talk"
+hotkey = "ctrl+alt+a"      # tap = ask one thing, hold = talk until you let go; also stops Aadi mid-reply
+mute_hotkey = "ctrl+alt+m" # pause / resume hands-free listening; "" = no key
 wake_word = "hey aadi"
+listen_timeout_s = 8       # after a tap: how long to wait for you to start talking
+sounds = true              # short tones when the mic opens and closes
+
+[ui]
+tray = true                # tray icon showing listening / thinking / speaking, with a menu
+notch = true               # glass notch at the top of the screen: state, captions, Talk / Stop / Settings
+glass = "refract"          # "refract" = real glass over what is behind it (the notch is then left out of
+                           # screenshots and screen sharing); "frosted" = smoked glass, no screen capture
+
+[tools]
+# Aadi's own Windows tools. With [agent].backend = "direct" they are sent with every
+# request (~1K tokens). Hermes gets them when [agent].toolsets includes "aadi".
+#   volume      get/set/up/down/mute the speakers
+#   media       play/pause, next, previous (any player)
+#   apps        open apps, websites and settings pages; switch to, minimize, maximize, close or list windows
+#   clipboard   read or replace the clipboard text
+#   web_search  search the web and answer from the results
+#   system      battery, screen brightness, lock, sleep / restart / shut down (asks first)
+enabled = ["volume", "media", "apps", "clipboard", "web_search", "system"]
 
 [ipc]
 host = "127.0.0.1"

@@ -157,11 +157,44 @@ pub struct Segmenter {
     cfg: SegmenterConfig,
     history: VecDeque<Vec<f32>>,
     state: State,
+    /// Push-to-talk key held: silence never ends the utterance (releasing the key does).
+    hold: bool,
 }
 
 impl Segmenter {
     pub fn new(cfg: SegmenterConfig) -> Self {
-        Self { cfg, history: VecDeque::new(), state: State::Idle { run: 0 } }
+        Self { cfg, history: VecDeque::new(), state: State::Idle { run: 0 }, hold: false }
+    }
+
+    pub fn in_speech(&self) -> bool {
+        matches!(self.state, State::Speech { .. })
+    }
+
+    pub fn set_hold(&mut self, hold: bool) {
+        self.hold = hold;
+    }
+
+    /// Enable or disable voice barge-in at runtime.
+    pub fn set_barge_in(&mut self, enabled: bool, min_speech_ms: u32) {
+        self.cfg.barge_in_frames = enabled.then(|| frames(min_speech_ms));
+    }
+
+    /// End the current utterance now (key released, mic muted). Returns whether one was open.
+    pub fn end_now(&mut self, out: &mut Vec<VadEvent>) -> bool {
+        let State::Speech { frames, speech, .. } = self.state else {
+            return false;
+        };
+        out.push(VadEvent::End { speech_ms: speech as u32 * FRAME_MS, total_ms: frames as u32 * FRAME_MS, forced: false });
+        self.state = State::Idle { run: 0 };
+        true
+    }
+
+    /// Forget everything, including the pre-roll: audio from before the mic
+    /// opened must never reach the brain.
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.state = State::Idle { run: 0 };
+        self.hold = false;
     }
 
     /// Feed one frame and its speech probability. `playing` = Aadi is talking.
@@ -214,7 +247,7 @@ impl Segmenter {
                     }
                 }
                 let forced = *frames >= cfg.max_frames;
-                if *silence >= cfg.end_frames || forced {
+                if (*silence >= cfg.end_frames && !self.hold) || forced {
                     out.push(VadEvent::End {
                         speech_ms: *speech as u32 * FRAME_MS,
                         total_ms: *frames as u32 * FRAME_MS,
@@ -328,6 +361,33 @@ mod tests {
         let k = kinds(&run(&mut seg, &probs, false, 0));
         // start | 4 silent frames, pause after 3 | speech, resume | 10 silent: pause, end
         assert_eq!(k, "S...p..r....p.......E");
+    }
+
+    #[test]
+    fn holding_the_key_ignores_silence_until_released() {
+        let mut seg = Segmenter::new(cfg());
+        seg.set_hold(true);
+        let mut probs = vec![0.9; 3];
+        probs.extend([0.0; 30]); // far past end_frames
+        let k = kinds(&run(&mut seg, &probs, false, 0));
+        assert!(!k.contains('E'), "silence must not end a held utterance: {k}");
+        assert!(k.contains('p'), "early transcription still gets its pause");
+        assert!(seg.in_speech());
+        let mut out = Vec::new();
+        assert!(seg.end_now(&mut out));
+        assert!(matches!(out[..], [VadEvent::End { speech_ms: 96, forced: false, .. }]));
+        assert!(!seg.in_speech());
+        assert!(!seg.end_now(&mut out), "nothing left to end");
+    }
+
+    #[test]
+    fn reset_drops_the_preroll() {
+        let mut seg = Segmenter::new(cfg());
+        run(&mut seg, &[0.0; 6], false, 0);
+        seg.reset();
+        let events = run(&mut seg, &[0.9; 3], false, 100);
+        let VadEvent::Start { preroll, .. } = &events[0] else { panic!() };
+        assert_eq!(preroll.first(), Some(&100.0), "no audio from before the reset");
     }
 
     #[test]
